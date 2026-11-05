@@ -108,7 +108,7 @@ def test_runner_static_bank_and_targets_are_versioned(cache):
     assert len(runner.snapshots) == 0
     # Exercise the changed replay/controller/BPTT interface as a unit, without
     # creating an experimental run, checkpoint, or a short training job.
-    from handmimic.replay import BatchedReplay
+    from handmimic.replay import BatchedReplay, ValidationReplay
     from handmimic.models import WorldModel, Critic
     from handmimic.rewards import Rewards
 
@@ -135,6 +135,19 @@ def test_runner_static_bank_and_targets_are_versioned(cache):
     cfg.actor_updates = 1
     result = trainer.actor_update(0)
     assert np.isfinite(result["actor_grad"]) and result["actor_grad"] > 0
+    trainer.ow = torch.optim.Adam(trainer.wm.parameters(), lr=0.0001)
+    trainer.validation = ValidationReplay(replay)
+    trainer.runners = [runner]
+    trainer.action_trust = torch.zeros(3)
+    trainer.wm_updates_done = 0
+    cfg.wm_updates = 1
+    cfg.wm_batch_size = 2
+    cfg.batch_size = 2
+    cfg.horizon = 4
+    metrics = trainer.wm_update()
+    assert np.isfinite(metrics["wm_loss"])
+    assert ((trainer.trust >= 0) & (trainer.trust <= 1)).all()
+    assert trainer.wm_updates_done == 1
     runner.env.close()
     with np.load(cache / "train/0.npz") as d:
         assert int(d["version"]) == CACHE_VERSION

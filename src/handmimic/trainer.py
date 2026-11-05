@@ -364,7 +364,7 @@ class Trainer:
                             runner.context[:1],
                         )
                         quality = 1.0 if name == "approach" else response["action_response_trust"]
-                        self.action_trust[stage].lerp_(quality, 0.25)
+                        self.action_trust[stage].mul_(0.75).add_(0.25 * quality)
                         out[f"action_response_{name}"] = quality
                 finally:
                     validation_env.close()
@@ -387,7 +387,7 @@ class Trainer:
                         1.0 if stage == 0 else float(self.action_trust[stage])
                     )
                     if h <= max(4, self.imagination_horizon):
-                        self.trust[stage].lerp_(quality, 0.1)
+                        self.trust[stage].mul_(0.9).add_(0.1 * quality)
                     out[f"trust_{name}_{h}"] = quality
                 out[f"validation_object_m_{h}"] = r["all"]["object_position_rmse_m"]
                 out[f"validation_hand_m_{h}"] = r["all"]["wrist_position_rmse_m"]
