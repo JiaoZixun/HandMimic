@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Durable 3 h single-GPU training, frozen source, scoring and two triptych videos."""
+"""Single-GPU training and evaluation using the current Git working tree."""
 
 import argparse
 import datetime as dt
@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import traceback
@@ -29,20 +28,27 @@ def main():
     status = run / "pipeline_status.json"
     if status.exists() or (run / "latest.pt").exists():
         raise RuntimeError("Choose a fresh run directory")
-    code = run / "code"
-    code.mkdir()
-    for folder in ("src", "scripts", "configs", "docs"):
-        shutil.copytree(
-            root / folder, code / folder, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
-        )
-    (code / "assets").symlink_to(root / "assets", target_is_directory=True)
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
     manifest = {
-        str(p.relative_to(code)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(code.rglob("*"))
-        if p.is_file() and p.suffix in (".py", ".yaml", ".sh")
+        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+        for name in sorted(filter(None, tracked))
+        if (root / name).is_file()
     }
     (run / "source_manifest.json").write_text(json.dumps(manifest, indent=2))
-    sys.path.insert(0, str(code / "src"))
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)
+    (run / "git_revision.json").write_text(
+        json.dumps(
+            dict(
+                commit=revision,
+                dirty=bool(dirty),
+                source_root=str(root),
+                execution="current working tree; no source copies under runs",
+            ),
+            indent=2,
+        )
+    )
+    sys.path.insert(0, str(root / "src"))
     from handmimic.config import Config
 
     cfg = Config.load(args.config, run_dir=str(run), max_minutes=args.minutes)
@@ -61,7 +67,8 @@ def main():
         gpu=1,
         minutes=args.minutes,
         num_envs=cfg.num_envs,
-        source_snapshot=str(code),
+        source_root=str(root),
+        git_commit=revision,
         train_eval_limit=100,
         stages=[],
     )
@@ -74,7 +81,7 @@ def main():
 
     env = dict(
         os.environ,
-        PYTHONPATH=str(code / "src"),
+        PYTHONPATH=str(root / "src"),
         CUDA_VISIBLE_DEVICES="1",
         HANDMIMIC_PHYSICAL_GPU="1",
         MUJOCO_GL="egl",

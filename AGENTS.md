@@ -10,5 +10,6 @@
 
 - Run all GPU experiments on physical GPU 1. Use `scripts/hm` or set `CUDA_VISIBLE_DEVICES=1` before importing CUDA libraries; logical `cuda:0` then refers to physical GPU 1.
 - Reuse `/data1/jiaozx/DexEffect/.venv/bin/python`; do not recreate the environment or download Torch without a specific need and user instruction.
-- Do not interrupt an ongoing formal training run to perform repository maintenance. Formal runs use a source snapshot; keep its provenance separate from later commits.
+- Do not interrupt an ongoing formal training run to perform repository maintenance.
+- Execute the current repository code directly. Do not copy source code into `runs`; record Git revisions and file checksums for provenance instead. Keep `runs` for configuration and generated experiment artifacts.
 - The user requested direct formal training without additional smoke runs. Report the checks actually performed and do not present unfinished training or evaluation as completed.

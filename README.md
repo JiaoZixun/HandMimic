@@ -89,13 +89,13 @@ ruff check src tests
 
 ## 2048 环境正式实验（2026-11-05）
 
-当前正式目录为 `runs/formal_inspire_2048_3h_20261105`。在共享 DexEffect Python 环境中运行，`CUDA_VISIBLE_DEVICES=1` 隔离物理 GPU 1。未另跑冒烟测试，启动前通过 Ruff 静态检查与 Python 语法编译。当前运行不是从 pilot 续训，使用新网络和独立的完整 3 小时预算。
+当前正式目录为 `runs/formal_inspire_2048_3h_20261105`。在共享 DexEffect Python 环境中运行，`CUDA_VISIBLE_DEVICES=1` 隔离物理 GPU 1。未另跑冒烟测试，启动前通过 Ruff 静态检查与 Python 语法编译。本次从新网络开始，原计划训练 3 小时；按用户要求在约 134 分钟停止。评估使用最近完整落盘的第 1549 轮 checkpoint，停止前日志最后记录到第 1563 轮。
 
 `configs/formal.yaml` 使用 2048 个物理环境；联合 WM 是 3 层 1024 隐藏单元，8 步拟合；10 个 WM 批次 × 2048 窗口、2048 个策略起点、最长 32 步想象，独立验证门控可缩短 horizon。该手部配置参考 SuperMimic 的 WM/BPTT 设置，但网络尺寸、采样频率、reset 采样和控制器是 HOI 适配，不能称作原论文所有超参数的逐项复现。
 
 正式运行采用 GPU `[time, environment]` 环形 replay，记录真实仿真前后状态、动作、接触、episode ID 和绝对时间戳；窗口同时检查 episode 与覆盖边界。每十个环境留一个作为独立 WM 验证源，训练从不采样这些环境的轨迹。物理可行的预接触 reset 在首次使用时验证并缓存，再批量应用，避免对 2048 个环境逐个查询碰撞。当前 GPU replay 仅支持单物体 bucket。
 
-数据范围仍是 Inspire 右手 + YCB object 1，官方 s0 划分中当前可用 **20 条 train、4 条 test**。train 评估上限为 100 条唯一序列；不足时使用全部可用数据，绝不重复凑数。test 使用全部可用序列。数据 manifest 与源代码 snapshot 随运行保存，防止训练中修改代码改变最终评估实现。
+数据范围仍是 Inspire 右手 + YCB object 1，官方 s0 划分中当前可用 **20 条 train、4 条 test**。train 评估上限为 100 条唯一序列；不足时使用全部可用数据，绝不重复凑数。test 使用全部可用序列。训练、评估与可视化直接使用仓库当前代码；`runs` 只保存配置、Git 版本、文件校验值和实验产物，不复制源代码。
 
 训练结束自动生成：
 
@@ -105,4 +105,6 @@ ruff check src tests
 - `physics_train.json`、`physics_test.json`：在新鲜仿真转移上比较训练后 WM、未训练初始 WM、物体静止和匀速基线，区分接触/非接触，报告 1/4/8/32 步位置、旋转与速度误差及接触精确率/召回率；
 - `EVALUATION.md`：最终指标汇总。
 
-`pipeline_status.json` 表示整个流程状态，`progress.json` 是每轮训练心跳，`training.log`/`metrics.jsonl`/`tb` 为日志。检查 `physics_contact_*` 比仅看 WM loss 更有意义。接触位置误差优于两个简单基线只是必要证据之一，不能代替实际抓握成功率或跨物体泛化测试。网络和优化器每 25 轮或 10 分钟保存一次，3 小时预算按训练循环墙钟计时，最后一个完整迭代可能稍微超过预算。
+`pipeline_status.json` 表示整个流程状态，`progress.json` 是每轮训练心跳，`training.log`/`metrics.jsonl`/`tb` 为日志。检查 `physics_contact_*` 比仅看 WM loss 更有意义。接触位置误差优于两个简单基线只是必要证据之一，不能代替实际抓握成功率或跨物体泛化测试。网络和优化器每 25 轮或 10 分钟保存一次，预算按训练循环墙钟计时，最后一个完整迭代可能稍微超过预算。
+
+MANO 视频逐帧更新前会显式绑定其 Renderer 的 OpenGL 上下文，避免三窗口切换后更新到错误窗口而显示静止初始网格。导出时另生成 `*_timeline.png`，展示多个时间点以检查运动同步。

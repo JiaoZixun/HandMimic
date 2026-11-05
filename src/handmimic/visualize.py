@@ -84,6 +84,21 @@ def human_scene(scene, vertices, faces):
     return mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
+def upload_mano_mesh(renderer, data, vertices, mesh_id, geom_id):
+    """Upload world-space MANO vertices into this renderer's own GL context."""
+    import mujoco
+
+    model = renderer.model
+    start, count = model.mesh_vertadr[mesh_id], model.mesh_vertnum[mesh_id]
+    rotation = data.geom_xmat[geom_id].reshape(3, 3)
+    model.mesh_vert[start : start + count] = (vertices - data.geom_xpos[geom_id]) @ rotation
+    # Every Renderer owns an independent OpenGL context. The previously rendered
+    # panel can still be current; uploading there leaves MANO's visible mesh frozen.
+    if renderer._gl_context is not None:
+        renderer._gl_context.make_current()
+    mujoco.mjr_uploadMesh(model, renderer._mjr_context, mesh_id)
+
+
 def render_triptych(cfg, evaluation, output, width=512, height=480):
     import mujoco
     import imageio.v2 as imageio
@@ -119,7 +134,6 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
     data = [mujoco.MjData(human_model), mujoco.MjData(robot_model), mujoco.MjData(robot_model)]
     mid = human_model.mesh("mano").id
     geom = human_model.geom("mano").id
-    adr = human_model.mesh_vertadr[mid]
     nvert = human_model.mesh_vertnum[mid]
     if nvert != vertices.shape[1]:
         raise ValueError("MuJoCo changed MANO topology during compilation")
@@ -133,14 +147,14 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
     writer = imageio.get_writer(
         str(output), fps=round(1 / dt), codec="libx264", macro_block_size=16
     )
+    preview_frames = sorted({0, min(35, len(states) - 1), len(states) // 2, len(states) - 1})
+    previews = []
     try:
         for t in range(len(states)):
             human = data[0]
             human.qpos[:7] = states[t, 37:44]
             mujoco.mj_forward(human_model, human)
-            rg = human.geom_xmat[geom].reshape(3, 3)
-            human_model.mesh_vert[adr : adr + nvert] = (vertices[t] - human.geom_xpos[geom]) @ rg
-            mujoco.mjr_uploadMesh(human_model, renderers[0]._mjr_context, mid)
+            upload_mano_mesh(renderers[0], human, vertices[t], mid, geom)
             panels = []
             for index, s in ((1, states[t]), (2, physics[min(t, len(physics) - 1)])):
                 d = data[index]
@@ -167,6 +181,8 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
                 draw.rectangle((2 * width, height - 35, 3 * width, height), fill=(130, 0, 0))
                 draw.text((2 * width + 8, height - 24), "FAILED: terminal pose held", fill="white")
             writer.append_data(np.asarray(img))
+            if t in preview_frames:
+                previews.append(np.asarray(img).copy())
             if t == min(35, len(states) - 1):
                 img.save(output.with_suffix(".png"))
     finally:
@@ -174,6 +190,8 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
         for renderer in renderers:
             renderer.close()
         env.close()
+    preview_path = output.with_name(output.stem + "_timeline.png")
+    Image.fromarray(np.concatenate(previews, axis=0)).save(preview_path)
     meta.update(
         split=report["split"],
         clip=str(reference),
@@ -181,6 +199,9 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
         physics_frames=len(physics),
         failed=selected["failed"],
         output=str(output),
+        preview=str(preview_path),
+        preview_frame_indices=preview_frames,
+        mano_mesh_upload="renderer-owned OpenGL context, updated every frame",
         panels=headings,
         third_panel="Actual MuJoCo rollout controlled by WM-trained policy; not direct WM state playback",
     )
