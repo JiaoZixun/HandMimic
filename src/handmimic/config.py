@@ -1,0 +1,101 @@
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+import os
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass
+class Paths:
+    dataset: str = field(
+        default_factory=lambda: os.getenv("DEX_YCB_DIR", "/data1/jiaozx/data/DexYCB_data")
+    )
+    retarget: str = field(
+        default_factory=lambda: os.getenv("DEX_RETARGETING_DIR", "/data1/jiaozx/dex-retargeting")
+    )
+    object_assets: str = "/data1/jiaozx/DexEffect/assets/objects"
+    cache: str = "artifacts/dexycb"
+
+
+@dataclass
+class Config:
+    paths: Paths = field(default_factory=Paths)
+    seed: int = 0
+    device: str = "cuda:1"
+    backend: str = "warp"
+    object_id: int | None = 1  # null: one geometry-conditioned WM across all prepared objects
+    num_envs: int = 64
+    dt: float = 0.02
+    substeps: int = 10
+    iterations: int = 2000
+    collect_steps: int = 128
+    wm_updates: int = 100
+    actor_updates: int = 10
+    batch_size: int = 256
+    wm_window: int = 8
+    horizon: int = 32
+    future_frames: int = 10
+    history: int = 3
+    replay_capacity: int = 200000
+    replay_steps: int = 512
+    gpu_replay: bool = False
+    hidden: int = 512
+    lr_wm: float = 0.0003
+    lr_actor: float = 0.0001
+    lr_critic: float = 0.0003
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    warmup_iterations: int = 10
+    ramp_iterations: int = 100
+    noise: float = 0.1
+    residual_scale: float = 0.3
+    checkpoint_every: int = 25
+    eval_every: int = 50
+    max_model_error: float = 4.0
+    ablation: str = "full"
+    run_dir: str = "runs/default"
+    max_minutes: float = 0.0
+    wall_checkpoint_minutes: float = 10.0
+    wm_batch_size: int | None = None
+    actor_batch_size: int | None = None
+
+    def validate(self):
+        for k in (
+            "num_envs",
+            "substeps",
+            "collect_steps",
+            "batch_size",
+            "wm_window",
+            "horizon",
+            "history",
+            "future_frames",
+        ):
+            if getattr(self, k) < 1:
+                raise ValueError(f"{k} must be positive")
+        if self.collect_steps < self.wm_window:
+            raise ValueError("collect_steps must be >= wm_window")
+        if self.backend not in ("native", "warp"):
+            raise ValueError("backend must be native or warp")
+        if self.ablation not in ("full", "hand_only", "no_contact", "no_critic"):
+            raise ValueError(f"unknown ablation: {self.ablation}")
+        if self.dt <= 0:
+            raise ValueError("dt must be positive")
+        if self.max_minutes < 0 or self.wall_checkpoint_minutes <= 0:
+            raise ValueError("invalid wall clock budget")
+        if self.gpu_replay and self.replay_steps < max(self.horizon, self.wm_window) + self.history:
+            raise ValueError("replay_steps must hold a complete prediction window and history")
+        return self
+
+    @classmethod
+    def load(cls, path=None, **overrides):
+        d = yaml.safe_load(Path(path).read_text()) if path else {}
+        d = d or {}
+        paths = Paths(**d.pop("paths", {}))
+        return cls(
+            paths=paths, **(d | {k: v for k, v in overrides.items() if v is not None})
+        ).validate()
+
+    def save(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(yaml.safe_dump(asdict(self), sort_keys=False))

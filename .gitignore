@@ -1,0 +1,27 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+/data/
+runs/
+artifacts/
+third_party/supermimic-upstream/
+third_party/humanoid-amp-ppo/
+MUJOCO_LOG.TXT
+*.log
+
+# Local secrets and generated experiment outputs.
+.env
+.env.*
+!.env.example
+*.pt
+*.pth
+*.ckpt
+*.mp4
+MANO_*.pkl
+dist/
+build/
+.coverage
+htmlcov/

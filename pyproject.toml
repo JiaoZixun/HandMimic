@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "handmimic"
+version = "0.1.0"
+description = "One differentiable hand-object world model for physics-based Inspire imitation"
+requires-python = ">=3.11,<3.13"
+license = "MIT"
+dependencies = [
+  "torch==2.7.1", "numpy>=1.26,<3", "scipy>=1.15", "PyYAML>=6",
+  "mujoco==3.11.0", "mujoco-warp==3.11.0", "warp-lang==1.14.0",
+  "trimesh>=4.8.3", "tensorboard", "opencv-python>=4.8",
+  "coacd>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.9"]
+geometry = ["rtree"]
+
+[project.scripts]
+hm = "handmimic.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/handmimic"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

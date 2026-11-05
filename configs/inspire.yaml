@@ -1,0 +1,12 @@
+# Reuses /data1/jiaozx/DexEffect/.venv; scripts/hm never installs Torch.
+paths:
+  dataset: /data1/jiaozx/data/DexYCB_data
+  retarget: /data1/jiaozx/dex-retargeting
+  object_assets: /data1/jiaozx/DexEffect/assets/objects
+  cache: artifacts/dexycb
+object_id: 1
+device: cuda:1
+backend: warp
+num_envs: 64
+iterations: 2000
+run_dir: runs/inspire_ycb1

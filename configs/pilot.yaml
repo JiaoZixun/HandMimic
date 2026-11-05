@@ -1,0 +1,21 @@
+paths:
+  cache: artifacts/dexycb
+object_id: 1
+device: cuda:1
+backend: warp
+num_envs: 32
+iterations: 30
+collect_steps: 64
+wm_updates: 30
+actor_updates: 2
+batch_size: 64
+wm_window: 8
+horizon: 16
+future_frames: 5
+history: 3
+hidden: 128
+warmup_iterations: 3
+ramp_iterations: 15
+checkpoint_every: 5
+eval_every: 10
+run_dir: runs/pilot_ycb1

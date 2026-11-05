@@ -1,0 +1,22 @@
+paths:
+  cache: artifacts/dexycb
+object_id: 1
+device: cpu
+backend: native
+num_envs: 2
+iterations: 3
+collect_steps: 32
+wm_updates: 20
+actor_updates: 1
+batch_size: 16
+wm_window: 4
+horizon: 4
+future_frames: 3
+history: 2
+hidden: 64
+warmup_iterations: 1
+ramp_iterations: 2
+checkpoint_every: 1
+eval_every: 0
+max_model_error: 4.0
+run_dir: runs/smoke

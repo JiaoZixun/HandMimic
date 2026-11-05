@@ -1,0 +1,32 @@
+# 2048 physical worlds on GPU 1; one joint hand/object WM; 3-hour training budget.
+paths:
+  cache: artifacts/dexycb
+object_id: 1
+device: cuda:1
+backend: warp
+num_envs: 2048
+iterations: 1000000000
+max_minutes: 180
+collect_steps: 16
+wm_updates: 10
+actor_updates: 1
+batch_size: 2048
+wm_batch_size: 2048
+actor_batch_size: 2048
+wm_window: 8
+horizon: 32
+future_frames: 10
+history: 3
+hidden: 1024
+gpu_replay: true
+replay_steps: 512
+warmup_iterations: 4
+ramp_iterations: 100
+checkpoint_every: 25
+wall_checkpoint_minutes: 10
+eval_every: 0
+max_model_error: 1.0
+lr_wm: 0.0002
+lr_actor: 0.0002
+lr_critic: 0.0002
+run_dir: runs/formal_inspire_3h
