@@ -118,28 +118,163 @@ class InspireKinematics:
             by_name[name] = by_name[source] * scale + offset
         return by_name
 
-    def fingertip_positions(self, base_pos, base_quat, drive_q):
-        """Return five world-space fingertip positions using tensor FK."""
+    def link_poses(self, base_pos, base_quat, drive_q):
+        """All URDF link poses; base is the simulator free-joint frame."""
         shape = base_pos.shape[:-1]
         device, dtype = base_pos.device, base_pos.dtype
+        if not hasattr(self, "_joint_tensors"):
+            self._joint_tensors = {}
+        key = (str(device), dtype)
+        if key not in self._joint_tensors:
+            self._joint_tensors[key] = [
+                (
+                    torch.as_tensor(j.xyz, device=device, dtype=dtype),
+                    torch.as_tensor(j.quat, device=device, dtype=dtype),
+                    torch.as_tensor(j.axis, device=device, dtype=dtype),
+                )
+                for j in self.joints
+            ]
         poses = {"base": (base_pos, normalize(base_quat))}
         qmap = (
             self.expand(drive_q)
             if drive_q.shape[-1] == 6
             else {name: drive_q[..., i] for i, name in enumerate(JOINT_NAMES)}
         )
-        for joint in self.joints:
+        for joint, (trans, oq, axis) in zip(self.joints, self._joint_tensors[key]):
             p0, q0 = poses[joint.parent]
-            trans = torch.as_tensor(joint.xyz, device=device, dtype=dtype).expand(*shape, 3)
-            oq = torch.as_tensor(joint.quat, device=device, dtype=dtype).expand(*shape, 4)
+            trans, oq = trans.expand(*shape, 3), oq.expand(*shape, 4)
             p = p0 + torch.matmul(matrix(q0), trans.unsqueeze(-1)).squeeze(-1)
             q = normalize(mul(q0, oq))
             if joint.kind == "revolute":
                 angle = qmap.get(joint.name, torch.zeros(shape, device=device, dtype=dtype))
-                axis = torch.as_tensor(joint.axis, device=device, dtype=dtype).expand(*shape, 3)
+                axis = axis.expand(*shape, 3)
                 q = normalize(mul(q, exp(axis * angle.unsqueeze(-1))))
             poses[joint.child] = (p, q)
+        return poses
+
+    def fingertip_positions(self, base_pos, base_quat, drive_q):
+        poses = self.link_poses(base_pos, base_quat, drive_q)
         return torch.stack([poses[name][0] for name in TIP_LINKS], dim=-2)
+
+    def palm_pose(self, base_pos, base_quat, drive_q):
+        """Palm = hand_base_link collision-box center, axes from the actual URDF.
+
+        Palm local x is the closing normal; -y runs toward the finger roots,
+        z is lateral. This includes base_joint's rotation (not an identity guess).
+        """
+        from .rotations import apply
+
+        joint = next(j for j in self.joints if j.child == "hand_base_link")
+        xyz = torch.as_tensor(joint.xyz, device=base_pos.device, dtype=base_pos.dtype).expand_as(
+            base_pos
+        )
+        quat = torch.as_tensor(joint.quat, device=base_pos.device, dtype=base_pos.dtype).expand_as(
+            base_quat
+        )
+        p = base_pos + apply(base_quat, xyz)
+        q = normalize(mul(base_quat, quat))
+        return p + apply(q, p.new_tensor([-0.0032, -0.1081, 0]).expand_as(p)), q
+
+    def collision_samples(self, base_pos, base_quat, drive_q):
+        """URDF collision-surface probes, grouped thumb..pinky,palm.
+
+        Cache local geometry once. These are differentiable proximity candidates,
+        not a replacement for the simulator's collision geometry or force labels.
+        """
+        from .rotations import apply
+
+        if not hasattr(self, "_probes"):
+            import trimesh
+
+            root = ET.parse(HAND_URDF).getroot()
+            probes = []
+            for link in root.findall("link"):
+                name = link.attrib["name"]
+                group = next(
+                    (
+                        i
+                        for i, f in enumerate(("thumb", "index", "middle", "ring", "pinky"))
+                        if name.startswith(f)
+                    ),
+                    5,
+                )
+                for col in link.findall("collision"):
+                    geo, origin = col.find("geometry"), col.find("origin")
+                    mesh = geo.find("mesh")
+                    if mesh is not None:
+                        v = np.asarray(
+                            trimesh.load(
+                                HAND_URDF.parent / mesh.attrib["filename"],
+                                force="mesh",
+                                process=False,
+                            ).vertices
+                        )
+                    elif geo.find("box") is not None:
+                        size = _xyz(geo.find("box").attrib["size"]) / 2
+                        v = (
+                            np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)])
+                            * size
+                        )
+                    elif geo.find("cylinder") is not None:
+                        cyl = geo.find("cylinder")
+                        rad, half = float(cyl.attrib["radius"]), float(cyl.attrib["length"]) / 2
+                        v = np.array(
+                            [
+                                [rad * np.cos(t), rad * np.sin(t), z]
+                                for t in np.linspace(0, 2 * np.pi, 8, endpoint=False)
+                                for z in (-half, half)
+                            ]
+                        )
+                    else:
+                        continue
+                    # Deterministic extremal surface probes + center of each face.
+                    lo, hi = v.min(0), v.max(0)
+                    center = (lo + hi) / 2
+                    pts = [v[np.argmin(v[:, i])] for i in range(3)]
+                    pts += [v[np.argmax(v[:, i])] for i in range(3)]
+                    pts += [
+                        center + np.eye(3)[i] * sign * (hi[i] - lo[i]) / 2
+                        for i in range(3)
+                        for sign in (-1, 1)
+                    ]
+                    pts = np.asarray(pts)
+                    if origin is not None:
+                        oq = torch.tensor(_quat_from_rpy(_xyz(origin.attrib.get("rpy"))))
+                        pts = pts @ matrix(oq).numpy().T + _xyz(origin.attrib.get("xyz"))
+                    probes.append((name, group, pts.astype(np.float32)))
+            self._probes = probes
+        poses = self.link_poses(base_pos, base_quat, drive_q)
+        points, groups = [], []
+        for name, group, pts in self._probes:
+            p, q = poses[name]
+            local = torch.as_tensor(pts, device=p.device, dtype=p.dtype)
+            points.append(
+                p[..., None, :]
+                + apply(
+                    q[..., None, :].expand(*p.shape[:-1], len(pts), 4),
+                    local.expand(*p.shape[:-1], len(pts), 3),
+                )
+            )
+            groups.extend([group] * len(pts))
+        return torch.cat(points, -2), torch.tensor(groups, device=base_pos.device)
+
+    def enclosure_calibration(self):
+        """Reachable palm-space region from open/half/closed tip FK; auditable in cache."""
+        from .rotations import apply, conj
+
+        upper = torch.tensor([1.308, 0.5997, 1.47, 1.47, 1.47, 1.47])
+        p, q = torch.zeros(3, 3), torch.tensor([[1.0, 0, 0, 0]]).expand(3, -1)
+        drive = torch.tensor([0.0, 0.5, 1.0])[:, None] * upper
+        tips = self.fingertip_positions(p, q, drive)
+        pp, pq = self.palm_pose(p, q, drive)
+        local = apply(conj(pq)[:, None, :].expand(-1, 5, -1), tips - pp[:, None, :])
+        # The grasp center lies between the opposing thumb and non-thumb tips.
+        centers = (local[:, 0] + local[:, 1:].mean(1)) / 2
+        center = centers[:2].mean(0)
+        extent = (local[:2].amax((0, 1)) - local[:2].amin((0, 1))) / 2
+        return dict(
+            tips=local.numpy(), center=center.numpy(), half_extent=extent.clamp_min(0.018).numpy()
+        )
 
 
 def build_scene_xml(

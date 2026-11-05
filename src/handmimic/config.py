@@ -59,6 +59,18 @@ class Config:
     wall_checkpoint_minutes: float = 10.0
     wm_batch_size: int | None = None
     actor_batch_size: int | None = None
+    snapshot_capacity: int = 2048
+    dynamic_starts: bool = True
+    carry_starts: bool = True
+    correct_approach: bool = True
+    certify_steps: int = 6
+    lift_clearance: float = 0.012
+    max_slip: float = 0.05
+    hold_seconds: float = 2.0
+    grasp_timeout: float = 5.0
+    gradient_every: int = 25
+    response_every: int = 25
+    model_variant: str = "contact_rigid"
 
     def validate(self):
         for k in (
@@ -81,6 +93,15 @@ class Config:
             raise ValueError(f"unknown ablation: {self.ablation}")
         if self.dt <= 0:
             raise ValueError("dt must be positive")
+        if (
+            self.snapshot_capacity < 1
+            or self.certify_steps < 1
+            or self.gradient_every < 1
+            or self.response_every < 1
+        ):
+            raise ValueError("invalid snapshot or diagnostic interval")
+        if self.model_variant not in ("contact_rigid", "joint_mlp"):
+            raise ValueError("unsupported dynamics variant")
         if self.max_minutes < 0 or self.wall_checkpoint_minutes <= 0:
             raise ValueError("invalid wall clock budget")
         if self.gpu_replay and self.replay_steps < max(self.horizon, self.wm_window) + self.history:

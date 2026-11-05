@@ -1,4 +1,4 @@
-# 2048 physical worlds on GPU 1; one joint hand/object WM; 3-hour training budget.
+# GPU 1; 2048 worlds; 180-minute budget. Independent v2 run, not v1 resume.
 paths:
   cache: artifacts/dexycb
 object_id: 1
@@ -29,4 +29,17 @@ max_model_error: 1.0
 lr_wm: 0.0002
 lr_actor: 0.0002
 lr_critic: 0.0002
-run_dir: runs/formal_inspire_3h
+run_dir: runs/formal_physics_grasp_transport_v2
+model_variant: contact_rigid
+dynamic_starts: true
+carry_starts: true
+correct_approach: true
+certify_steps: 6
+lift_clearance: 0.012
+max_slip: 0.05
+hold_seconds: 2.0
+grasp_timeout: 5.0
+snapshot_capacity: 2048
+gradient_every: 25
+response_every: 25
+residual_scale: 1.0

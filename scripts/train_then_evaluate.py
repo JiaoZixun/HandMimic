@@ -161,18 +161,19 @@ def main():
             "",
             f"Training budget: {args.minutes:g} minutes. GPU 1. Environments: {cfg.num_envs}.",
             "",
-            "| Split | Evaluated / available | Success | Early failure |",
-            "|---|---:|---:|---:|",
+            "| Split | Evaluated / available | Grasp held 2 s | Full transport + hold | Legacy pose threshold | Early failure |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
         for split in ("train", "test"):
             result = json.loads((run / f"eval_{split}" / "report.json").read_text())
             lines.append(
-                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result['success_rate']:.2%} | {result['failure_rate']:.2%} |"
+                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result['grasp_2s_success_rate']:.2%} | {result['transport_success_rate']:.2%} | {result['legacy_pose_threshold_success_rate']:.2%} | {result['failure_rate']:.2%} |"
             )
         lines += [
             "",
             "Train evaluation limit is 100 unique clips; all available clips are used when fewer exist.",
             "Videos: train_triptych.mp4 and test_triptych.mp4. Fixed first clips, no selection by outcome.",
+            "Success requires simultaneous loaded opposition, hand support, table unloading, clearance, low slip and actual continuous hold time. Carry-snapshot diagnostics do not count toward tabletop task success.",
             "Physics: physics_train.json and physics_test.json compare contact-conditioned model errors against frozen-object, constant-velocity and initial-WM baselines on identical fresh simulator transitions.",
         ]
         (run / "EVALUATION.md").write_text("\n".join(lines) + "\n")

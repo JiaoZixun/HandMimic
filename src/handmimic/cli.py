@@ -11,13 +11,24 @@ from .config import Config
 def parser():
     p = argparse.ArgumentParser(description="HandMimic: DexYCB → Inspire → one joint WM → BPTT")
     sub = p.add_subparsers(dest="command", required=True)
-    for command in ("doctor", "prepare", "train", "evaluate", "smoke", "diagnose", "visualize"):
+    for command in (
+        "doctor",
+        "prepare",
+        "upgrade-cache",
+        "train",
+        "evaluate",
+        "smoke",
+        "diagnose",
+        "visualize",
+    ):
         q = sub.add_parser(command)
         q.add_argument("--config")
         q.add_argument("--device")
         q.add_argument("--backend", choices=["native", "warp"])
         q.add_argument("--object-id", type=int)
         q.add_argument("--num-envs", type=int)
+        if command == "upgrade-cache":
+            q.add_argument("--split", choices=["train", "val", "test"])
         if command == "prepare":
             q.add_argument("--sequence", action="append", dest="names")
             q.add_argument("--limit", type=int, default=1)
@@ -86,6 +97,10 @@ def main():
         from .data.prepare import prepare
 
         prepare(cfg, a.names, a.limit, cfg.object_id, a.split)
+    elif a.command == "upgrade-cache":
+        from .data.derived import upgrade_cache
+
+        print(json.dumps(upgrade_cache(cfg, a.split), indent=2))
     elif a.command == "train":
         from .trainer import Trainer
 
@@ -130,7 +145,7 @@ def main():
             report = render_triptych(cfg, a.evaluation, a.output)
         print(json.dumps(report, indent=2))
     elif a.command == "smoke":
-        from .data.library import MotionLibrary, reference_action
+        from .data.library import MotionLibrary
         from .trainer import Runner
         import torch
 
@@ -139,8 +154,9 @@ def main():
         try:
             for t in range(a.steps):
                 s = runner.env.state()
-                r = lib.at(runner.ids, runner.frames + t + 1)
-                nxt, info = runner.env.step(reference_action(s, r))
+                a = torch.zeros_like(s[:, :12])
+                a[:, 6:] = -1
+                nxt, info = runner.env.step(a)
                 if not info["valid"].all():
                     raise RuntimeError("nonfinite physics in smoke")
             print(

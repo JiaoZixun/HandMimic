@@ -29,6 +29,24 @@ class HandObjectEnv:
         self.oq = int(self.model.jnt_qposadr[self.model.joint("object_free").id])
         self.od = int(self.model.jnt_dofadr[self.model.joint("object_free").id])
         self.fa = [self.model.actuator(f"{j}_position").id for j in DRIVE_JOINTS]
+        self.context = st.physical_context(self.model, self.obj, dt, device).expand(num_envs, -1)
+        # Recover collision vertices in the free-joint body frame. MuJoCo mesh
+        # vertices are centered in their principal-axis geom frames.
+        dd = mujoco.MjData(self.model)
+        dd.qpos[self.oq : self.oq + 7] = [0, 0, 0, 1, 0, 0, 0]
+        mujoco.mj_forward(self.model, dd)
+        vertices = []
+        for g in range(self.model.ngeom):
+            if self.model.geom_bodyid[g] == self.obj:
+                mid = self.model.geom_dataid[g]
+                a, b = self.model.mesh_vertadr[mid], self.model.mesh_vertnum[mid]
+                vertices.append(
+                    self.model.mesh_vert[a : a + b] @ dd.geom_xmat[g].reshape(3, 3).T
+                    + dd.geom_xpos[g]
+                )
+        self.object_vertices = torch.tensor(
+            np.concatenate(vertices), device=device, dtype=torch.float32
+        )
         self.memory = st.initial_state(num_envs, device)[..., 50:].clone()
         if backend == "warp":
             from mjlab.sim import Simulation, SimulationCfg, MujocoCfg
@@ -157,7 +175,58 @@ class HandObjectEnv:
                 ],
                 device=self.device,
             )
-        return after, {"valid": valid, "contacts": self.contacts.read()}
+        info = self.contacts.read()
+        info.update(valid=valid, targets=torch.cat((p, q, j), -1), clearance=self.clearance(after))
+        return after, info
+
+    def clearance(self, states):
+        q = states[:, st.OQ][:, None, :]
+        points = apply(
+            q.expand(-1, len(self.object_vertices), -1),
+            self.object_vertices[None].expand(len(states), -1, -1),
+        )
+        return (points[..., 2] + states[:, st.OP][:, 2, None]).amin(-1) - self.context[
+            : len(states), 18
+        ]
+
+    def snapshot(self, ids=None):
+        """Dynamic reset differs from stationary reference reset; no velocity is discarded."""
+        ids = torch.arange(self.n, device=self.device) if ids is None else ids
+        fields = ("qpos", "qvel", "ctrl", "qacc_warmstart", "qfrc_applied", "xfrc_applied")
+        if self.backend == "warp":
+            out = {k: getattr(self.d, k)[ids].clone() for k in fields}
+        else:
+            out = {
+                k: torch.tensor(
+                    np.stack([getattr(self.datas[i], k).copy() for i in ids.tolist()]),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                for k in fields
+            }
+        out["memory"] = self.memory[ids].clone()
+        return out
+
+    def restore(self, snapshot, ids=None):
+        ids = torch.arange(self.n, device=self.device) if ids is None else ids
+        if len(snapshot["qpos"]) != len(ids):
+            raise ValueError("snapshot batch does not match reset ids")
+        if self.backend == "warp":
+            self.d.qpos[ids] = snapshot["qpos"].to(self.device)
+            self.d.qvel[ids] = snapshot["qvel"].to(self.device)
+            self.sim.forward()
+            for k in ("ctrl", "qacc_warmstart", "qfrc_applied", "xfrc_applied"):
+                getattr(self.d, k)[ids] = snapshot[k].to(self.device)
+        else:
+            for j, i in enumerate(ids.tolist()):
+                d = self.datas[i]
+                mujoco.mj_resetData(self.model, d)
+                d.qpos[:] = snapshot["qpos"][j].cpu().numpy()
+                d.qvel[:] = snapshot["qvel"][j].cpu().numpy()
+                mujoco.mj_forward(self.model, d)
+                for k in ("ctrl", "qacc_warmstart", "qfrc_applied", "xfrc_applied"):
+                    getattr(d, k)[:] = snapshot[k][j].cpu().numpy()
+        self.memory[ids] = snapshot["memory"].to(self.device)
 
     def reset_clearance(self, s, hand_only=False):
         """Native collision query for RSI; never install penetrating contact demos."""

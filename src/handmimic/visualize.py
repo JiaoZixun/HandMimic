@@ -113,6 +113,8 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
         states, dt, oid = d["states"], float(d["dt"]), int(d["object_id"])
     with np.load(evaluation / "rollout_0000.npz") as d:
         actual, initial = d["states"], d["initial_state"]
+        tasks = d["tasks"] if "tasks" in d else None
+        weights = d["weights"] if "weights" in d else None
     # Cache includes t=0 followed by every executed post-step state.
     physics = np.concatenate((initial[None], actual))
     vertices, faces, meta = mano_track(cfg, reference)
@@ -147,22 +149,45 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
     writer = imageio.get_writer(
         str(output), fps=round(1 / dt), codec="libx264", macro_block_size=16
     )
-    preview_frames = sorted({0, min(35, len(states) - 1), len(states) // 2, len(states) - 1})
+    total_frames = max(len(states), len(physics))
+    preview_frames = sorted({0, min(35, total_frames - 1), total_frames // 2, total_frames - 1})
+    from .robot import InspireKinematics
+    from .rotations import matrix, apply
+    import torch
+
+    fk = InspireKinematics()
+    calibration = fk.enclosure_calibration()
     previews = []
     try:
-        for t in range(len(states)):
+        for t in range(total_frames):
+            rt = min(t, len(states) - 1)
             human = data[0]
-            human.qpos[:7] = states[t, 37:44]
+            human.qpos[:7] = states[rt, 37:44]
             mujoco.mj_forward(human_model, human)
-            upload_mano_mesh(renderers[0], human, vertices[t], mid, geom)
+            upload_mano_mesh(renderers[0], human, vertices[rt], mid, geom)
             panels = []
-            for index, s in ((1, states[t]), (2, physics[min(t, len(physics) - 1)])):
+            for index, s in ((1, states[rt]), (2, physics[min(t, len(physics) - 1)])):
                 d = data[index]
                 d.qpos[:7], d.qpos[env.jq] = s[:7], s[st.Q]
                 d.qpos[env.oq : env.oq + 7] = s[37:44]
                 mujoco.mj_forward(robot_model, d)
-            for renderer, d in zip(renderers, data):
+            for index, (renderer, d) in enumerate(zip(renderers, data)):
                 renderer.update_scene(d, cam)
+                if index == 2:
+                    x = torch.tensor(physics[min(t, len(physics) - 1)])[None]
+                    pp, pq = fk.palm_pose(x[:, st.WP], x[:, st.WQ], x[:, st.Q])
+                    center = pp + apply(pq, torch.tensor(calibration["center"])[None])
+                    scene = renderer.scene
+                    if scene.ngeom < scene.maxgeom:
+                        mujoco.mjv_initGeom(
+                            scene.geoms[scene.ngeom],
+                            mujoco.mjtGeom.mjGEOM_BOX,
+                            calibration["half_extent"].astype(np.float64),
+                            center[0].numpy().astype(np.float64),
+                            matrix(pq)[0].numpy().reshape(-1).astype(np.float64),
+                            np.array([0.2, 0.8, 1.0, 0.16], np.float32),
+                        )
+                        scene.ngeom += 1
                 panels.append(renderer.render().copy())
             img = Image.fromarray(np.concatenate(panels, axis=1))
             draw = ImageDraw.Draw(img)
@@ -175,11 +200,52 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
                 draw.rectangle((index * width, 0, (index + 1) * width, 42), fill=(20, 20, 20))
                 draw.text((index * width + 8, 8), title, fill="white")
                 draw.text(
-                    (index * width + 8, 25), f"{report['split']}  t={t * dt:.2f}s", fill="white"
+                    (index * width + 8, 25),
+                    f"{report['split']}  t={(rt if index < 2 else min(t, len(physics) - 1)) * dt:.2f}s",
+                    fill="white",
                 )
             if selected["failed"] and t >= len(physics) - 1:
                 draw.rectangle((2 * width, height - 35, 3 * width, height), fill=(130, 0, 0))
-                draw.text((2 * width + 8, height - 24), "FAILED: terminal pose held", fill="white")
+                draw.text(
+                    (2 * width + 8, height - 24),
+                    f"FAILED at {(len(physics) - 1) * dt:.2f}s; pose held",
+                    fill="white",
+                )
+            else:
+                events = selected.get("events", {})
+                current = [k for k, v in events.items() if v <= min(t, len(physics) - 1) * dt]
+                event = current[-1] if current else "approach"
+                draw.rectangle((2 * width, height - 118, 3 * width, height), fill=(20, 20, 20))
+                draw.text(
+                    (2 * width + 8, height - 112),
+                    f"Physics executed: {min(t, len(physics) - 1) * dt:.2f}s / {(len(physics) - 1) * dt:.2f}s",
+                    fill="white",
+                )
+                draw.text((2 * width + 8, height - 96), f"Event: {event}", fill="white")
+                if tasks is not None and t:
+                    clock = float(tasks[min(t - 1, len(tasks) - 1), 2]) * dt
+                    draw.text(
+                        (2 * width + 8, height - 80),
+                        f"Object reference clock: {clock:.2f}s",
+                        fill="white",
+                    )
+                if weights is not None and t:
+                    colors = ((90, 180, 255), (255, 180, 60), (80, 220, 130))
+                    for j, name in enumerate(("A", "G", "C")):
+                        draw.text((2 * width + 8 + j * 65, height - 57), name, fill=colors[j])
+                        stop = min(t, len(weights))
+                        xy = [
+                            (
+                                2 * width + 8 + k / max(1, len(weights) - 1) * (width - 16),
+                                height - 5 - weights[k, j] * 35,
+                            )
+                            for k in range(stop)
+                        ]
+                        if len(xy) > 1:
+                            draw.line(xy, fill=colors[j], width=2)
+            if t >= len(states):
+                draw.text((8, 48), "Reference ended; physical hold continues", fill="white")
+                draw.text((width + 8, 48), "Reference ended; physical hold continues", fill="white")
             writer.append_data(np.asarray(img))
             if t in preview_frames:
                 previews.append(np.asarray(img).copy())
@@ -195,8 +261,12 @@ def render_triptych(cfg, evaluation, output, width=512, height=480):
     meta.update(
         split=report["split"],
         clip=str(reference),
-        frames=len(states),
+        frames=total_frames,
         physics_frames=len(physics),
+        physics_executed_seconds=(len(physics) - 1) * dt,
+        events=selected.get("events", {}),
+        task_weights=weights is not None,
+        palm_region_calibration="URDF open/half/closed FK",
         failed=selected["failed"],
         output=str(output),
         preview=str(preview_path),

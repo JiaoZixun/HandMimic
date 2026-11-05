@@ -1,4 +1,4 @@
-"""SuperMimic-style online simulator replay + multi-step WM + differentiable control."""
+"""Online simulator replay + one contact-structured WM + continuous-task BPTT."""
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -6,15 +6,28 @@ import json
 import os
 import random
 import time
+import hashlib
 import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.utils.tensorboard import SummaryWriter
-from .data.library import MotionLibrary, future_goals, reference_action, goal_features
+from .data.library import MotionLibrary, future_goals, reference_action
 from .envs.physics import HandObjectEnv
 from .models import WorldModel, Actor, Critic, state as st
-from .replay import Replay, BatchedReplay, ValidationReplay
+from .replay import BatchedReplay, ValidationReplay
 from .rewards import Rewards, failure
+from .interaction import (
+    TASK_DIM,
+    N,
+    B,
+    ELAPSED,
+    initial_task,
+    update_task,
+    policy_features,
+    InteractionGeometry,
+)
+from .starts import SnapshotBank, bearing_certificate
+from .schema import CHECKPOINT_VERSION, metadata, check_checkpoint
 
 
 @contextmanager
@@ -30,8 +43,16 @@ def frozen(*modules):
             p.requires_grad_(flag)
 
 
-def policy_action(actor, s, history, goal, geometry, ref, scale):
-    return (reference_action(s, ref) + scale * actor(history, goal, geometry)).clamp(-1, 1)
+def policy_action(actor, s, history, goal, geometry, ref, scale=1.0, task=None):
+    """Independent finger targets; trusted wrist feedforward fades BEFORE contact."""
+    learned = actor(history, goal, geometry)
+    near = task[..., N] if task is not None else 1 - ref["stage"][..., 0]
+    trust = ref["approach_confidence"] * (1 - near).square()
+    wrist = torch.tanh(
+        torch.atanh(learned[..., :6].clamp(-0.99999, 0.99999))
+        + trust[..., None] * torch.tanh(reference_action(s, ref))
+    )
+    return torch.cat((wrist, learned[..., 6:]), -1)
 
 
 class Runner:
@@ -42,140 +63,142 @@ class Runner:
             root / "scene.xml", n, cfg.backend, cfg.device, cfg.dt, cfg.substeps
         )
         self.geometry = torch.tensor(
-            np.load(root / "points.npy").reshape(-1), device=cfg.device
-        ).expand(n, -1)
-        self.context = torch.tensor(
-            [
-                float(self.env.model.body_mass[self.env.obj]) / 0.15,
-                0.8,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                cfg.dt / 0.02,
-            ],
+            np.concatenate(
+                (np.load(root / "points.npy"), np.load(root / "normals.npy")), -1
+            ).reshape(-1),
             device=cfg.device,
         ).expand(n, -1)
+        self.context = self.env.context
         self.ids = torch.zeros(n, device=cfg.device, dtype=torch.long)
         self.frames = torch.zeros_like(self.ids)
-        self.history = torch.zeros(n, cfg.history, st.FEATURE_DIM, device=cfg.device)
+        self.task = torch.zeros(n, TASK_DIM, device=cfg.device)
+        self.history = torch.zeros(n, cfg.history, st.FEATURE_DIM + TASK_DIM, device=cfg.device)
         self.returns = torch.zeros(n, device=cfg.device)
         self.elapsed = torch.zeros(n, device=cfg.device)
+        self.certified_steps = torch.zeros_like(self.ids)
         self.reset_banks = {}
+        self.near_bank_indices = {}
+        self.snapshots = SnapshotBank(cfg.snapshot_capacity)
+        self.geo = InteractionGeometry()
         self.replay_ids = None
+        self.validation_snapshots = {}
         self.reset(torch.arange(n, device=cfg.device))
 
     def reset_bank(self, clip):
         if clip in self.reset_banks:
             return self.reset_banks[clip]
         c = self.lib.clips[clip]
-        contact = (c["contacts"].max(-1).values > 0.4).nonzero().flatten()
-        end = int(contact[0]) if len(contact) else min(25, len(c["states"]))
-        choices = (c["clearance"][: max(1, end)] > 0.003).nonzero().flatten().tolist()
-        frames = sorted(set([0] + choices))
-        states = []
-        for f in frames:
-            x = c["states"][f].clone()
-            # Do not start with a hovering reference object. Put its lowest collision
-            # vertex onto the table, retaining the source's initial resting orientation.
-            base = c["states"][0]
-            x[st.OP], x[st.OQ] = base[st.OP], base[st.OQ]
-            m = self.env.model
-            verts = []
-            # MuJoCo stores mesh vertices in centered principal-axis frames. Recover
-            # each geom transform using a native forward pass before measuring bottom.
-            d = __import__("mujoco").MjData(m)
-            d.qpos[self.env.oq : self.env.oq + 7] = x[37:44].cpu().numpy()
-            __import__("mujoco").mj_forward(m, d)
-            for g in range(m.ngeom):
-                if m.geom_bodyid[g] != self.env.obj:
-                    continue
-                mid = m.geom_dataid[g]
-                a, b = m.mesh_vertadr[mid], m.mesh_vertnum[mid]
-                v = m.mesh_vert[a : a + b] @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g]
-                verts.append(v)
-            bottom = float(np.concatenate(verts)[:, 2].min())
-            x[st.OP][2] += 0.001 - bottom
-            # Reject penetrating RSI; back off the wrist, open fingers, and recheck.
-            if self.env.reset_clearance(x) < -0.0005:
-                q = self.env.model.qpos0[self.env.jq]
-                x[st.Q] = torch.tensor(q, device=self.env.device, dtype=x.dtype)
-                for _ in range(30):
-                    x[st.WP][2] += 0.01
-                    if self.env.reset_clearance(x) >= -0.0005:
-                        break
-                else:
-                    raise RuntimeError("failed to find a non-penetrating reset")
-            states.append(x)
-        bank = (torch.tensor(frames, device=self.env.device), torch.stack(states))
-        self.reset_banks[clip] = bank
-        return bank
+        end = c["approach_end"]
+        frames = torch.linspace(0, end, min(end + 1, 48), device=self.env.device).long().unique()
+        states = c["approach_states"][frames].clone()
+        enclosure, *_ = self.geo.enclosure(
+            states, geometry=self.geometry[:1].expand(len(states), -1)
+        )
+        near = (enclosure > 0.6).nonzero().flatten()
+        if not len(near):
+            raise ValueError("reference has no feasible palm-near G start")
+        self.near_bank_indices[clip] = near
+        # The derived reference has a resting object and collision-checked open hand.
+        for x in states:
+            if self.env.reset_clearance(x, hand_only=True) < -0.0005:
+                raise ValueError("v2 pregrasp reset is penetrating; prepare references again")
+        self.reset_banks[clip] = (frames, states)
+        return frames, states
 
     def reset(self, ids, start_frame=None, clip_ids=None):
-        n = len(ids)
-        if not n:
+        if not len(ids):
             return
-        clips = self.lib.sample(n, self.oid) if clip_ids is None else clip_ids
-        frames = torch.empty(n, device=ids.device, dtype=torch.long)
-        states = torch.empty(n, st.STATE_DIM, device=ids.device)
+        clips = self.lib.sample(len(ids), self.oid) if clip_ids is None else clip_ids
+        frames = torch.empty_like(ids)
+        states = torch.empty(len(ids), st.STATE_DIM, device=ids.device)
         for clip in clips.unique().tolist():
             mask = clips == clip
-            bank_frames, bank_states = self.reset_bank(clip)
-            if start_frame is None:
-                choice = torch.randint(len(bank_frames), (int(mask.sum()),), device=ids.device)
+            bf, bs = self.reset_bank(clip)
+            if start_frame is not None:
+                match = (bf == start_frame).nonzero().flatten()
+                if not len(match):
+                    raise ValueError("requested static start absent from bank")
+                choice = match[0].expand(int(mask.sum()))
             else:
-                choice = torch.full(
-                    (int(mask.sum()),),
-                    int((bank_frames == start_frame).nonzero()[0]),
-                    device=ids.device,
-                    dtype=torch.long,
-                )
-            frames[mask], states[mask] = bank_frames[choice], bank_states[choice]
+                # Full table initial states >=35%; near-object G >=45%; others A.
+                draw = torch.rand(int(mask.sum()), device=ids.device)
+                choice = torch.randint(len(bf), (len(draw),), device=ids.device)
+                near = self.near_bank_indices[clip]
+                near_choice = near[torch.randint(len(near), (len(draw),), device=ids.device)]
+                choice = torch.where(draw < 0.45, near_choice, choice)
+                choice = torch.where(draw > 0.65, torch.zeros_like(choice), choice)
+            frames[mask], states[mask] = bf[choice], bs[choice]
         self.env.reset(states, ids)
         self.ids[ids], self.frames[ids] = clips, frames
         current = self.env.state()[ids]
-        self.history[ids] = st.features(current)[:, None].expand(-1, self.cfg.history, -1)
+        memory = initial_task(current, self.lib.grasp_frames[clips])
+        memory[:, ELAPSED] = frames.float()
+        near, *_ = self.geo.enclosure(current, geometry=self.geometry[ids])
+        memory[:, N] = near
+        self.task[ids] = memory
+        self.history[ids] = policy_features(current, memory)[:, None].expand(
+            -1, self.cfg.history, -1
+        )
         self.returns[ids] = 0
         self.elapsed[ids] = 0
+        self.certified_steps[ids] = 0
+        if start_frame is None and self.cfg.dynamic_starts:
+            draw = torch.rand(len(ids), device=ids.device)
+            draw = torch.where(frames == 0, torch.ones_like(draw), draw)
+            for stage, mask in ((1, draw < 0.1), (2, (draw >= 0.1) & (draw < 0.25))):
+                if stage == 2 and not self.cfg.carry_starts:
+                    continue
+                selected = ids[mask]
+                saved = self.snapshots.sample(len(selected), stage)
+                if saved is None or not len(selected):
+                    continue
+                self.env.restore(saved, selected)
+                self.ids[selected], self.frames[selected] = saved["clip"], saved["frame"]
+                self.task[selected], self.history[selected] = saved["task"], saved["history"]
+
+    def advance(self, nxt, info):
+        self.task = update_task(
+            nxt,
+            self.task,
+            info,
+            self.geometry,
+            self.lib.grasp_frames[self.ids],
+            self.lib.lengths[self.ids] - 1,
+            self.cfg.dt,
+            self.geo,
+        )
+        self.frames += 1
+        self.elapsed += 1
+        self.history = torch.cat((self.history[:, 1:], policy_features(nxt, self.task)[:, None]), 1)
+
+    def timeout(self):
+        # Finite budget includes delay/regrasp and a REAL 2 s terminal hold suffix.
+        limit = (
+            self.lib.approach_lengths[self.ids].maximum(self.lib.lengths[self.ids]) * self.cfg.dt
+            + self.cfg.grasp_timeout
+            + self.cfg.hold_seconds
+        ) / self.cfg.dt
+        return self.task[:, ELAPSED] >= limit
 
     @torch.no_grad()
-    def collect_batched(self, actor, reward, replay, iteration):
-        cfg = self.cfg
+    def collect(self, actor, reward, replay, validation, iteration):
         logs = []
-        for _ in range(cfg.collect_steps):
+        for _ in range(self.cfg.collect_steps):
             s = self.env.state()
-            goals = future_goals(self.lib, s, self.ids, self.frames + 1, cfg.future_frames)
-            ref = self.lib.at(self.ids, self.frames + 1)
-            a = policy_action(actor, s, self.history, goals, self.geometry, ref, cfg.residual_scale)
-            a = (a + cfg.noise * torch.randn_like(a)).clamp(-1, 1)
+            m = self.task.clone()
+            goal = future_goals(self.lib, s, self.ids, m, self.cfg.future_frames)
+            ref = self.lib.reference(self.ids, m, 1)
+            a = policy_action(actor, s, self.history, goal, self.geometry, ref, task=m)
+            a = torch.tanh(
+                torch.atanh(a.clamp(-0.99999, 0.99999)) + self.cfg.noise * torch.randn_like(a)
+            )
             nxt, info = self.env.step(a)
-            fail = failure(nxt, ref) | ~info["valid"]
-            timeout = self.frames + 1 >= self.lib.lengths[self.ids] - 1
-            done = fail | timeout
-            value, terms = reward(
-                nxt,
-                a,
-                ref,
-                curriculum(cfg, iteration),
-                cfg.ablation,
-                contact_support=info["contacts"],
-                previous_action=s[:, st.PA],
-            )
-            self.returns += torch.nan_to_num(value, nan=0.0)
-            self.elapsed += 1
-            logs.append({k: torch.nan_to_num(v).mean() for k, v in terms.items()})
-            logs[-1]["contact_fraction"] = (info["contacts"].max(-1).values > 0).float().mean()
-            logs[-1]["opposed_contact_fraction"] = (
-                ((info["contacts"][:, 0] > 0) & (info["contacts"][:, 1:].max(-1).values > 0))
-                .float()
-                .mean()
-            )
-            logs[-1]["invalid_fraction"] = (~info["valid"]).float().mean()
+            info["dt"] = self.cfg.dt
+            self.advance(torch.nan_to_num(nxt), info)
+            fail = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
+            done = fail | self.timeout()
+            value, terms = reward(nxt, a, ref, self.task, self.geometry, info, s[:, st.PA])
+            self.returns += torch.nan_to_num(value)
             replay.add_batch(
                 self.replay_ids,
                 s,
@@ -184,119 +207,55 @@ class Runner:
                 fail,
                 done,
                 info["valid"],
-                info["contacts"],
+                info,
                 self.ids,
-                self.frames,
+                self.frames - 1,
+                m,
+                self.task,
+                value,
             )
             replay.advance()
-            self.frames += 1
-            self.history = torch.cat(
-                (self.history[:, 1:], st.features(torch.nan_to_num(nxt))[:, None]), 1
+            bearing = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
+            self.certified_steps = torch.where(bearing, self.certified_steps + 1, 0)
+            if self.cfg.dynamic_starts:
+                # Storing at most eight snapshots per step bounds memory bandwidth.
+                g = ((info["contacts"][:, :6].amax(-1) > 0.2) & ~done).nonzero().flatten()[:4]
+                c = (
+                    ((self.certified_steps >= self.cfg.certify_steps) & ~done)
+                    .nonzero()
+                    .flatten()[:4]
+                )
+                self.snapshots.add(self.env, g, self.ids, self.frames, self.task, self.history, 1)
+                self.snapshots.add(self.env, c, self.ids, self.frames, self.task, self.history, 2)
+            heldout = (self.ids % 5 == 0) & ~done
+            for name, mask in dict(
+                approach=info["contacts"][:, :6].amax(-1) < 0.1,
+                contact=info["contacts"][:, :6].amax(-1) > 0.1,
+                bearing=self.task[:, B] > 0.35,
+            ).items():
+                candidates = (mask & heldout).nonzero().flatten()[:1]
+                if len(candidates):
+                    self.validation_snapshots[name] = self.env.snapshot(candidates)
+            terms.update(
+                contact_fraction=info["contacts"][:, :6].amax(-1),
+                opposed_contact_fraction=info["opposed"],
+                bearing_fraction=bearing.float(),
+                invalid_fraction=(~info["valid"]).float(),
             )
+            logs.append({k: torch.nan_to_num(v).mean() for k, v in terms.items()})
             ended = done.nonzero().flatten()
             if len(ended):
-                denom = self.lib.lengths[self.ids[ended]].float() * 4
-                self.lib.update_score(self.ids[ended], self.returns[ended] / denom)
-                self.reset(ended)
-        return {k: float(torch.stack([x[k] for x in logs]).mean()) for k in logs[0]}
-
-    @torch.no_grad()
-    def collect(self, actor, reward, replay, validation, iteration):
-        if isinstance(replay, BatchedReplay):
-            return self.collect_batched(actor, reward, replay, iteration)
-        cfg = self.cfg
-        n = self.env.n
-        segments = [
-            dict(
-                states=[],
-                actions=[],
-                failures=[],
-                contacts=[],
-                clip=int(self.ids[i]),
-                frame=int(self.frames[i]),
-            )
-            for i in range(n)
-        ]
-        logs = []
-        nsegments = 0
-
-        def flush(i):
-            nonlocal nsegments
-            seg = segments[i]
-            if seg["actions"]:
-                target = validation if (iteration * n + i + nsegments) % 10 == 0 else replay
-                target.add(
-                    torch.stack(seg["states"]),
-                    torch.stack(seg["actions"]),
-                    torch.stack(seg["failures"]),
-                    seg["clip"],
-                    seg["frame"],
-                    self.context[i],
-                    self.geometry[i],
-                    torch.stack(seg["contacts"]),
+                self.lib.update_score(
+                    self.ids[ended], self.returns[ended] / self.elapsed[ended].clamp_min(1)
                 )
-                nsegments += 1
-            segments[i] = dict(
-                states=[],
-                actions=[],
-                failures=[],
-                contacts=[],
-                clip=int(self.ids[i]),
-                frame=int(self.frames[i]),
+                self.reset(ended)
+        out = {k: float(torch.stack([x[k] for x in logs]).mean()) for k in logs[0]}
+        out["snapshot_count"] = len(self.snapshots)
+        if self.snapshots.data is not None:
+            out["carry_snapshot_count"] = int(
+                (self.snapshots.data["stage"][: len(self.snapshots)] == 2).sum()
             )
-
-        for _ in range(cfg.collect_steps):
-            s = self.env.state()
-            goals = future_goals(self.lib, s, self.ids, self.frames + 1, cfg.future_frames)
-            ref = self.lib.at(self.ids, self.frames + 1)
-            a = policy_action(actor, s, self.history, goals, self.geometry, ref, cfg.residual_scale)
-            a = (a + cfg.noise * torch.randn_like(a)).clamp(-1, 1)
-            next_s, info = self.env.step(a)
-            fail = failure(next_s, ref) | ~info["valid"]
-            timeout = self.frames + 1 >= self.lib.lengths[self.ids] - 1
-            r, terms = reward(
-                next_s,
-                a,
-                ref,
-                object_weight=curriculum(cfg, iteration),
-                ablation=cfg.ablation,
-                contact_support=info["contacts"],
-                previous_action=s[:, st.PA],
-            )
-            self.returns += torch.nan_to_num(r, nan=0.0)
-            self.elapsed += 1
-            logs.append({k: float(torch.nan_to_num(v).mean()) for k, v in terms.items()})
-            for i in range(n):
-                seg = segments[i]
-                if bool(info["valid"][i]):
-                    if not seg["states"]:
-                        seg["states"].append(s[i])
-                    seg["states"].append(next_s[i])
-                    seg["actions"].append(a[i])
-                    seg["failures"].append(fail[i])
-                    seg["contacts"].append(info["contacts"][i])
-                if bool(fail[i] | timeout[i]):
-                    flush(i)
-            self.frames += 1
-            self.history = torch.cat(
-                (self.history[:, 1:], st.features(torch.nan_to_num(next_s))[:, None]), 1
-            )
-            done = (fail | timeout).nonzero().flatten()
-            if len(done):
-                # Failed steps count against the full remaining clip, preventing a
-                # short failed episode from looking easy to the adaptive sampler.
-                denom = (self.lib.lengths[self.ids[done]]).float() * 4
-                self.lib.update_score(self.ids[done], self.returns[done] / denom)
-                self.reset(done)
-                for i in done.tolist():
-                    segments[i].update(clip=int(self.ids[i]), frame=int(self.frames[i]))
-        for i in range(n):
-            flush(i)
-        return {k: sum(d[k] for d in logs) / len(logs) for k in logs[0]}
-
-
-def curriculum(cfg, iteration):
-    return max(0.0, min(1.0, (iteration - cfg.warmup_iterations + 1) / max(1, cfg.ramp_iterations)))
+        return out
 
 
 class Trainer:
@@ -308,67 +267,72 @@ class Trainer:
         torch.set_num_threads(4)
         torch.set_float32_matmul_precision("high")
         self.device = cfg.device
-        self.lib = MotionLibrary(cfg.paths.cache, object_id=cfg.object_id, device=cfg.device)
+        self.lib = MotionLibrary(
+            cfg.paths.cache,
+            object_id=cfg.object_id,
+            device=cfg.device,
+            correct_approach=cfg.correct_approach,
+        )
         if any(abs(c["dt"] - cfg.dt) > 1e-6 for c in self.lib.clips):
-            raise ValueError("reference dt differs from config; prepare again with this config")
-        self.wm = WorldModel(cfg.hidden, cfg.dt).to(cfg.device)
+            raise ValueError("reference dt mismatch")
+        self.wm = WorldModel(cfg.hidden, cfg.dt, cfg.model_variant, cfg.substeps).to(cfg.device)
+        self.library_fingerprint = {
+            p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in self.lib.paths
+        }
         self.actor = Actor(cfg.hidden, cfg.history, cfg.future_frames).to(cfg.device)
         self.critic = Critic(cfg.hidden, cfg.history, cfg.future_frames).to(cfg.device)
         self.ow = torch.optim.Adam(self.wm.parameters(), lr=cfg.lr_wm)
         self.oa = torch.optim.Adam(self.actor.parameters(), lr=cfg.lr_actor, betas=(0.9, 0.95))
         self.oc = torch.optim.Adam(self.critic.parameters(), lr=cfg.lr_critic)
-        if cfg.gpu_replay:
-            self.replay = BatchedReplay(cfg.num_envs, cfg.replay_steps, cfg.device)
-            self.validation = ValidationReplay(self.replay)
-        else:
-            self.replay = Replay(cfg.replay_capacity, cfg.seed)
-            self.validation = Replay(max(10000, cfg.replay_capacity // 10), cfg.seed + 1)
+        self.replay = BatchedReplay(cfg.num_envs, cfg.replay_steps, cfg.device)
+        self.validation = ValidationReplay(self.replay)
         self.reward = Rewards()
         self.start = 0
-        self.imagination_horizon = min(cfg.wm_window, cfg.horizon)
+        self.imagination_horizon = min(4, cfg.horizon)
+        self.trust = torch.zeros(3, device=cfg.device)
         objects = sorted(self.lib.object_ids)
-        if cfg.gpu_replay and len(objects) != 1:
-            raise ValueError("batched GPU replay currently requires one object bucket")
-        self.runners = [
-            Runner(cfg, self.lib, oid, max(1, cfg.num_envs // len(objects))) for oid in objects
-        ]
-        if cfg.gpu_replay:
-            offset = 0
-            for runner in self.runners:
-                runner.replay_ids = torch.arange(offset, offset + runner.env.n, device=cfg.device)
-                self.replay.bind(runner.replay_ids, runner.context, runner.geometry)
-                offset += runner.env.n
+        if cfg.num_envs % len(objects):
+            raise ValueError("num_envs must divide evenly across objects")
+        self.runners = [Runner(cfg, self.lib, oid, cfg.num_envs // len(objects)) for oid in objects]
+        offset = 0
+        for runner in self.runners:
+            runner.replay_ids = torch.arange(offset, offset + runner.env.n, device=cfg.device)
+            self.replay.bind(runner.replay_ids, runner.context, runner.geometry)
+            offset += runner.env.n
         self.run = Path(cfg.run_dir)
         self.run.mkdir(parents=True, exist_ok=True)
         cfg.save(self.run / "config.yaml")
         self.writer = SummaryWriter(str(self.run / "tb"))
+        self.actor_updates_done = 0
+        self.wm_updates_done = 0
+        self.action_trust = torch.zeros(3, device=cfg.device)
+
+    def wm_loss(self, b):
+        return self.wm.window_loss(
+            b["states"],
+            b["actions"],
+            b["context"],
+            b["geometry"],
+            b["failures"],
+            b["contacts"],
+            loads=b["normal_load"],
+            impulses=b["impulse"],
+            angular_impulses=b["angular_impulse"],
+            opposed=b["opposed"],
+            targets=b["targets"],
+            slips=b["slip"],
+        )
 
     def wm_update(self):
-        cfg = self.cfg
         out = {}
-
-        def failure_goals(b):
-            offsets = torch.arange(1, len(b["actions"]) + 1, device=self.device)
-            ids = b["clip"][None].expand(len(offsets), -1)
-            refs = self.lib.at(ids, b["frame"][None] + offsets[:, None])
-            return goal_features(b["states"][1:], refs)
-
-        for _ in range(cfg.wm_updates):
+        for _ in range(self.cfg.wm_updates):
             try:
                 b = self.replay.sample(
-                    cfg.wm_batch_size or cfg.batch_size, cfg.wm_window, self.device
+                    self.cfg.wm_batch_size or self.cfg.batch_size, self.cfg.wm_window, self.device
                 )
             except ValueError:
                 return dict(wm_ready=0.0)
-            loss, metrics = self.wm.window_loss(
-                b["states"],
-                b["actions"],
-                b["context"],
-                b["geometry"],
-                b["failures"],
-                b["contacts"],
-                failure_goals(b),
-            )
+            loss, metrics = self.wm_loss(b)
             if not torch.isfinite(loss):
                 raise FloatingPointError("nonfinite WM loss")
             self.ow.zero_grad(set_to_none=True)
@@ -376,235 +340,270 @@ class Trainer:
             torch.nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
             self.ow.step()
             out = {k: float(v) for k, v in metrics.items()}
-        with torch.no_grad():
-            from .diagnostics import dynamics_report
+        from .diagnostics import dynamics_report, paired_response, PathScene
 
-            try:
-                heldout = self.validation.sample(
-                    min(512, cfg.wm_batch_size or cfg.batch_size), cfg.wm_window, self.device
+        if self.wm_updates_done % self.cfg.response_every == 0:
+            for runner in self.runners:
+                if not runner.validation_snapshots:
+                    continue
+                validation_env = HandObjectEnv(
+                    PathScene(self.cfg, runner.oid),
+                    device=self.device,
+                    dt=self.cfg.dt,
+                    substeps=self.cfg.substeps,
                 )
-                diagnostic = dynamics_report(self.wm, heldout, horizons=(cfg.wm_window,))
-                result = diagnostic["horizons"][str(cfg.wm_window)]
-                for group in ("all", "contact", "no_contact"):
-                    for key, value in result[group].items():
-                        out[f"physics_{group}_{key}"] = float(value)
-                out["physics_contact_recall"] = diagnostic["contact_recall"]
-                out["physics_contact_precision"] = diagnostic["contact_precision"]
-            except ValueError:
-                pass
-            out["wm_ready"] = 0.0
-            # Back off imagination length when long-range predictions are untrusted.
-            # The critic supplies the value beyond the validated differentiable window.
-            horizons = sorted(
-                {
-                    cfg.horizon,
-                    min(cfg.horizon, cfg.wm_window),
-                    min(cfg.horizon, max(1, cfg.wm_window // 2)),
-                },
-                reverse=True,
-            )
-            for horizon in horizons:
                 try:
-                    b = self.validation.sample(
-                        cfg.wm_batch_size or cfg.batch_size, horizon, self.device
-                    )
+                    for stage, name in enumerate(("approach", "contact", "bearing")):
+                        if name not in runner.validation_snapshots:
+                            continue
+                        response = paired_response(
+                            self.wm,
+                            validation_env,
+                            runner.validation_snapshots[name],
+                            runner.geometry[:1],
+                            runner.context[:1],
+                        )
+                        quality = 1.0 if name == "approach" else response["action_response_trust"]
+                        self.action_trust[stage].lerp_(quality, 0.25)
+                        out[f"action_response_{name}"] = quality
+                finally:
+                    validation_env.close()
+        self.wm_updates_done += 1
+        with torch.no_grad():
+            accepted = 0
+            for h in sorted({1, 4, 8, 16, 32, self.cfg.horizon}):
+                if h > self.cfg.horizon:
+                    continue
+                try:
+                    b = self.validation.sample(min(512, self.cfg.batch_size), h, self.device)
                 except ValueError:
                     continue
-                _, m = self.wm.window_loss(
-                    b["states"],
-                    b["actions"],
-                    b["context"],
-                    b["geometry"],
-                    b["failures"],
-                    b["contacts"],
-                    failure_goals(b),
-                )
-                out["wm_validation"] = float(m["wm_kstep"])
-                out["wm_validation_object"] = float(m["wm_object_kstep"])
-                out["imagination_horizon"] = horizon
-                if max(out["wm_validation"], out["wm_validation_object"]) < cfg.max_model_error:
-                    out["wm_ready"] = 1.0
-                    self.imagination_horizon = horizon
-                    break
+                report = dynamics_report(self.wm, b, horizons=(h,))
+                r = report["horizons"][str(h)]
+                for stage, name in enumerate(("approach", "contact", "bearing")):
+                    v = r.get(name, {})
+                    # Missing bearing samples cannot confer bearing trust.
+                    quality = float(v.get("trust", 0.0)) * (
+                        1.0 if stage == 0 else float(self.action_trust[stage])
+                    )
+                    if h <= max(4, self.imagination_horizon):
+                        self.trust[stage].lerp_(quality, 0.1)
+                    out[f"trust_{name}_{h}"] = quality
+                out[f"validation_object_m_{h}"] = r["all"]["object_position_rmse_m"]
+                out[f"validation_hand_m_{h}"] = r["all"]["wrist_position_rmse_m"]
+                if r["all"]["normalized_error"] < self.cfg.max_model_error:
+                    accepted = max(accepted, h)
+            if accepted:
+                self.imagination_horizon = max(1, accepted)
+        out.update(wm_ready=float(accepted > 0), imagination_horizon=self.imagination_horizon)
         return out
 
-    def actor_update(self, iteration):
-        cfg = self.cfg
-        horizon = self.imagination_horizon
-        logs = {}
-        for _ in range(cfg.actor_updates):
-            b = self.replay.sample(
-                cfg.actor_batch_size or cfg.batch_size, 1, self.device, history=cfg.history
+    def critic_update(self):
+        b = self.replay.sample(
+            self.cfg.actor_batch_size or self.cfg.batch_size,
+            1,
+            self.device,
+            history=self.cfg.history,
+        )
+        s, m = b["states"][0], b["tasks"][0]
+        goals = future_goals(self.lib, s, b["clip"], m, self.cfg.future_frames)
+        next_s, next_m = b["states"][1], b["tasks"][1]
+        nh = torch.cat((b["history"][:, 1:], policy_features(next_s, next_m)[:, None]), 1)
+        ng = future_goals(self.lib, next_s, b["clip"], next_m, self.cfg.future_frames)
+        with torch.no_grad():
+            target = b["reward"][0] + self.cfg.gamma * (~b["done"][0]).float() * self.critic(
+                nh, ng, b["geometry"]
             )
-            s = b["states"][0].detach()
-            g = b["geometry"]
-            c = b["context"]
-            ids = b["clip"]
-            frame = b["frame"]
+        loss = F.smooth_l1_loss(self.critic(b["history"], goals, b["geometry"]), target)
+        self.oc.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
+        self.oc.step()
+        return float(loss.detach())
+
+    def actor_update(self, iteration):
+        logs = {}
+        for _ in range(self.cfg.actor_updates):
+            b = self.replay.sample(
+                self.cfg.actor_batch_size or self.cfg.batch_size,
+                1,
+                self.device,
+                history=self.cfg.history,
+            )
+            s, m = b["states"][0].detach(), b["tasks"][0].detach()
             hist = b["history"].detach()
-            trajectory = []
-            survival = torch.ones(len(s), device=self.device)
-            objective = 0.0
+            g, c, ids = b["geometry"], b["context"], b["clip"]
+            anchor = (s[:, st.OP].detach(), s[:, st.OQ].detach())
+            objective = s.new_zeros(len(s))
+            survival = torch.ones_like(objective)
+            components = [s.new_zeros(()) for _ in range(4)]
+            actions = []
             with frozen(self.wm, self.critic):
-                for h in range(horizon):
-                    goals = future_goals(self.lib, s, ids, frame + h + 1, cfg.future_frames)
-                    ref = self.lib.at(ids, frame + h + 1)
-                    action = policy_action(self.actor, s, hist, goals, g, ref, cfg.residual_scale)
-                    nxt = self.wm.step(s, action, c, g)
-                    r, _ = self.reward(
+                for h in range(self.imagination_horizon):
+                    goals = future_goals(self.lib, s, ids, m, self.cfg.future_frames)
+                    ref = self.lib.reference(ids, m, 1)
+                    a = policy_action(self.actor, s, hist, goals, g, ref, task=m)
+                    actions.append(a)
+                    nxt, info = self.wm.step(s, a, c, g, True)
+                    nm = update_task(
                         nxt,
-                        action,
-                        ref,
-                        curriculum(cfg, iteration),
-                        cfg.ablation,
-                        contact_support=self.wm.contact_logits(nxt, g).sigmoid(),
-                        previous_action=s[:, st.PA],
+                        m,
+                        info,
+                        g,
+                        self.lib.grasp_frames[ids],
+                        self.lib.lengths[ids] - 1,
+                        self.cfg.dt,
+                        self.reward.geometry,
                     )
-                    p = self.wm.failure_logits(nxt, g, goal_features(nxt, ref)).sigmoid()
-                    # Respect reference end; never bootstrap imagined repeated end frames.
-                    active = (frame + h + 1 < self.lib.lengths[ids]).float()
-                    discount = survival * active
-                    objective = objective + (cfg.gamma**h) * discount * (r - 0.5 * p)
-                    next_hist = torch.cat((hist[:, 1:], st.features(nxt)[:, None]), 1)
-                    trajectory.append(
-                        (
-                            hist.detach(),
-                            goals.detach(),
-                            (r - 0.5 * p).detach(),
-                            (1 - p).detach() * active,
+                    r, terms = self.reward(
+                        nxt, a, ref, nm, g, info, s[:, st.PA], anchor=anchor, trust=self.trust
+                    )
+                    p = self.wm.failure_logits(nxt, g).sigmoid()
+                    # Episode clock, never demonstration-end masking. Phase crossings
+                    # retain state, memory and controller gradients in one graph.
+                    active = (
+                        nm[:, ELAPSED]
+                        < (
+                            self.lib.approach_lengths[ids].maximum(self.lib.lengths[ids])
+                            + (self.cfg.grasp_timeout + self.cfg.hold_seconds) / self.cfg.dt
                         )
-                    )
+                    ).float()
+                    objective = objective + self.cfg.gamma**h * survival * active * (r - 0.1 * p)
+                    for k, key in enumerate(("loss_A", "loss_G", "loss_C", "loss_weights")):
+                        components[k] = components[k] + terms[key].mean()
                     survival = survival * (1 - p) * active
-                    s, hist = nxt, next_hist
-                goals = future_goals(self.lib, s, ids, frame + horizon + 1, cfg.future_frames)
-                v = self.critic(hist, goals, g)
-                terminal = torch.zeros_like(v) if cfg.ablation == "no_critic" else v
-                objective = objective + cfg.gamma**horizon * survival * terminal
+                    hist = torch.cat((hist[:, 1:], policy_features(nxt, nm)[:, None]), 1)
+                    s, m = nxt, nm
+                goal = future_goals(self.lib, s, ids, m, self.cfg.future_frames)
+                if self.cfg.ablation != "no_critic":
+                    objective += (
+                        self.cfg.gamma**self.imagination_horizon
+                        * survival
+                        * self.critic(hist, goal, g)
+                        * self.trust.mean()
+                    )
                 loss = -objective.mean()
                 if not torch.isfinite(loss):
-                    raise FloatingPointError("nonfinite imagination loss")
+                    raise FloatingPointError("nonfinite BPTT loss")
+                if self.actor_updates_done % self.cfg.gradient_every == 0:
+                    for name, term in zip(("A", "G", "C", "weights"), components):
+                        grad = torch.autograd.grad(
+                            term, actions, retain_graph=True, allow_unused=True
+                        )
+                        valid = [x.square().sum() for x in grad if x is not None]
+                        logs[f"gradient_{name}"] = (
+                            float(torch.stack(valid).sum().sqrt()) if valid else 0.0
+                        )
                 self.oa.zero_grad(set_to_none=True)
                 loss.backward()
                 norm = torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
                 if not torch.isfinite(norm):
                     raise FloatingPointError("nonfinite BPTT gradient")
                 self.oa.step()
-            # Lambda return targets from the same imagined rollout; fitting is detached.
-            with torch.no_grad():
-                values = [self.critic(hh, gg, g) for hh, gg, _, _ in trajectory] + [v.detach()]
-                ret = v.detach()
-                targets = []
-                for t in reversed(range(len(trajectory))):
-                    _, _, r, alive = trajectory[t]
-                    ret = r + cfg.gamma * alive * (
-                        (1 - cfg.gae_lambda) * values[t + 1] + cfg.gae_lambda * ret
-                    )
-                    targets.append(ret)
-                targets = list(reversed(targets))
-            vl = torch.stack(
-                [
-                    F.mse_loss(self.critic(hh, gg, g), target)
-                    for (hh, gg, _, _), target in zip(trajectory, targets)
-                ]
-            ).mean()
-            self.oc.zero_grad(set_to_none=True)
-            vl.backward()
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
-            self.oc.step()
-            logs = dict(
+            self.actor_updates_done += 1
+            logs.update(
                 actor_loss=float(loss.detach()),
-                critic_loss=float(vl.detach()),
                 actor_grad=float(norm),
+                critic_loss=self.critic_update(),
             )
         return logs
 
     def save(self, iteration, path=None):
         path = Path(path or self.run / "latest.pt")
         ckpt = dict(
-            version=1,
-            physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU"),
+            version=CHECKPOINT_VERSION,
+            schema=metadata(),
             iteration=iteration,
-            wm=self.wm.state_dict(),
-            actor=self.actor.state_dict(),
-            critic=self.critic.state_dict(),
-            ow=self.ow.state_dict(),
-            oa=self.oa.state_dict(),
-            oc=self.oc.state_dict(),
+            physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU"),
+            config=__import__("dataclasses").asdict(self.cfg),
+            library=self.lib.paths,
+            library_fingerprint=self.library_fingerprint,
+            torch_rng=torch.get_rng_state(),
+            numpy_rng=np.random.get_state(),
+            python_rng=random.getstate(),
+            imagination_horizon=self.imagination_horizon,
+            trust=self.trust,
+            actor_updates_done=self.actor_updates_done,
             sampler_score=self.lib.score,
             sampler_count=self.lib.count,
-            library=self.lib.paths,
-            config=__import__("dataclasses").asdict(self.cfg),
-            torch_rng=torch.get_rng_state(),
+            wm_updates_done=self.wm_updates_done,
+            action_trust=self.action_trust,
             cuda_rng=torch.cuda.get_rng_state(self.device)
             if str(self.device).startswith("cuda")
             else None,
-            imagination_horizon=self.imagination_horizon,
-            numpy_rng=np.random.get_state(),
-            python_rng=random.getstate(),
+            **{
+                k: getattr(self, k).state_dict()
+                for k in ("wm", "actor", "critic", "ow", "oa", "oc")
+            },
         )
-        temporary = path.with_suffix(".tmp")
-        torch.save(ckpt, temporary)
-        temporary.replace(path)
+        temp = path.with_suffix(".tmp")
+        torch.save(ckpt, temp)
+        temp.replace(path)
         return path
 
     def resume(self, path):
         d = torch.load(path, map_location=self.device, weights_only=False)
+        check_checkpoint(d)
         if d["library"] != self.lib.paths:
             raise ValueError("resume library mismatch")
-        for key in ("wm", "actor", "critic", "ow", "oa", "oc"):
-            getattr(self, key).load_state_dict(d[key])
+        if d.get("library_fingerprint") != self.library_fingerprint:
+            raise ValueError("resume reference content changed")
+        for k in ("wm", "actor", "critic", "ow", "oa", "oc"):
+            getattr(self, k).load_state_dict(d[k])
         self.lib.score.copy_(d["sampler_score"])
         self.lib.count.copy_(d["sampler_count"])
+        self.trust.copy_(d["trust"])
+        self.actor_updates_done = d["actor_updates_done"]
+        self.action_trust.copy_(d["action_trust"])
+        self.wm_updates_done = d["wm_updates_done"]
         torch.set_rng_state(d["torch_rng"].cpu())
         np.random.set_state(d["numpy_rng"])
         random.setstate(d["python_rng"])
-        self.start = d["iteration"] + 1
-        self.imagination_horizon = d.get(
-            "imagination_horizon", min(self.cfg.wm_window, self.cfg.horizon)
-        )
-        if d.get("cuda_rng") is not None and torch.cuda.is_available():
+        if d.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(d["cuda_rng"].cpu(), self.device)
-        # Replay is intentionally recollected after resuming; the actor gate waits for it.
+        self.start = d["iteration"] + 1
+        self.imagination_horizon = d["imagination_horizon"]
 
     def train(self):
-        if self.start == 0:
+        if not self.start:
             self.save(-1, self.run / "initial.pt")
-        training_started = time.monotonic()
-        last_checkpoint = training_started
-        completed_iteration = self.start - 1
+        started = time.monotonic()
+        last_checkpoint = started
+        completed = self.start - 1
         try:
             for iteration in range(self.start, self.cfg.iterations):
-                if (
-                    self.cfg.max_minutes
-                    and time.monotonic() - training_started >= self.cfg.max_minutes * 60
-                ):
+                if self.cfg.max_minutes and time.monotonic() - started >= self.cfg.max_minutes * 60:
                     break
                 t = time.monotonic()
                 metrics = {}
-                for r in self.runners:
+                for runner in self.runners:
                     metrics.update(
-                        r.collect(self.actor, self.reward, self.replay, self.validation, iteration)
+                        runner.collect(
+                            self.actor, self.reward, self.replay, self.validation, iteration
+                        )
                     )
                 metrics.update(self.wm_update())
-                if metrics.get("wm_ready", 0) and iteration >= self.cfg.warmup_iterations:
+                # Geometry/hand learning must start even with empty C and untrusted object dynamics.
+                if iteration >= self.cfg.warmup_iterations:
                     metrics.update(self.actor_update(iteration))
                 metrics.update(
                     iteration=iteration,
                     replay=self.replay.size,
                     seconds=time.monotonic() - t,
-                    object_weight=curriculum(self.cfg, iteration),
-                    elapsed_seconds=time.monotonic() - training_started,
+                    elapsed_seconds=time.monotonic() - started,
+                    effective_actor_updates=self.actor_updates_done,
                     env_steps=(iteration - self.start + 1)
                     * self.cfg.collect_steps
-                    * sum(r.env.n for r in self.runners),
+                    * self.cfg.num_envs,
                 )
                 heartbeat = dict(
                     iteration=iteration,
                     elapsed_seconds=metrics["elapsed_seconds"],
                     budget_minutes=self.cfg.max_minutes,
                     env_steps=metrics["env_steps"],
-                    num_envs=sum(r.env.n for r in self.runners),
+                    num_envs=self.cfg.num_envs,
                     physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU"),
+                    schema=metadata(),
                     metrics=metrics,
                 )
                 temp = self.run / "progress.tmp"
@@ -615,37 +614,28 @@ class Trainer:
                     f.write(json.dumps(metrics) + "\n")
                 for k, v in metrics.items():
                     self.writer.add_scalar(k, v, iteration)
-                completed_iteration = iteration
+                completed = iteration
                 if (
                     (iteration + 1) % self.cfg.checkpoint_every == 0
-                    or iteration + 1 == self.cfg.iterations
                     or time.monotonic() - last_checkpoint >= self.cfg.wall_checkpoint_minutes * 60
                 ):
                     self.save(iteration)
                     last_checkpoint = time.monotonic()
-                if self.cfg.eval_every and (iteration + 1) % self.cfg.eval_every == 0:
-                    from .evaluate import evaluate
-
-                    report = evaluate(self.cfg, self.actor, split="train", limit=3)
-                    (self.run / f"eval_{iteration + 1:06d}.json").write_text(
-                        json.dumps(report, indent=2)
-                    )
-            final_path = self.save(completed_iteration, self.run / "final.pt")
-            self.save(completed_iteration)
+            final = self.save(completed, self.run / "final.pt")
+            self.save(completed)
             (self.run / "training_result.json").write_text(
                 json.dumps(
                     dict(
                         completed=True,
-                        iteration=completed_iteration,
-                        elapsed_seconds=time.monotonic() - training_started,
-                        budget_minutes=self.cfg.max_minutes,
-                        checkpoint=str(final_path),
-                        physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU"),
+                        iteration=completed,
+                        elapsed_seconds=time.monotonic() - started,
+                        checkpoint=str(final),
+                        effective_actor_updates=self.actor_updates_done,
                     ),
                     indent=2,
                 )
             )
         finally:
             self.writer.close()
-            for r in self.runners:
-                r.env.close()
+            for runner in self.runners:
+                runner.env.close()

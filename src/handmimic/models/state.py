@@ -4,7 +4,7 @@ import torch
 from ..rotations import exp, mul, conj, log, normalize, apply, rot6d
 from ..robot import DRIVE_INDICES, InspireKinematics, JOINT_NAMES
 
-STATE_DIM, ACTION_DIM, CONTEXT_DIM, GEOMETRY_DIM = 75, 12, 12, 192
+STATE_DIM, ACTION_DIM, CONTEXT_DIM, GEOMETRY_DIM = 75, 12, 20, 384
 WP, WQ, Q, WV, WW, QD = (
     slice(0, 3),
     slice(3, 7),
@@ -33,10 +33,10 @@ def initial_state(n, device="cpu"):
 
 def action_targets(s, action):
     """12 bounded controls -> finite wrist increments, absolute six finger targets."""
-    a = action.clamp(-1, 1)
+    a = action
     p = s[..., TP] + a[..., :3] * 0.01
     # Bound target drift from actual wrist to prevent integrator windup.
-    p = s[..., WP] + (p - s[..., WP]).clamp(-0.05, 0.05)
+    p = s[..., WP] + 0.05 * torch.tanh((p - s[..., WP]) / 0.05)
     q = normalize(mul(s[..., TQ], exp(a[..., 3:6] * 0.08)))
     lower = torch.zeros(6, device=s.device, dtype=s.dtype)
     upper = torch.tensor([1.308, 0.5997, 1.47, 1.47, 1.47, 1.47], device=s.device, dtype=s.dtype)
@@ -46,7 +46,97 @@ def action_targets(s, action):
 
 def update_memory(s, a):
     p, q, j = action_targets(s, a)
-    return torch.cat((s[..., :50], p, q, j, a.clamp(-1, 1)), -1)
+    return torch.cat((s[..., :50], p, q, j, a), -1)
+
+
+def targets_tensor(s, action):
+    return torch.cat(action_targets(s, action), -1)
+
+
+def with_targets(s, action, targets=None):
+    targets = targets_tensor(s, action) if targets is None else targets
+    return torch.cat((s[..., :50], targets, action), -1)
+
+
+def physical_context(model, obj, dt, device="cpu"):
+    """SI: mass, body-frame inertia(9), body->COM(3), mu hand/table, g(3), table z, dt."""
+    import numpy as np
+    import mujoco
+
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, model.body_iquat[obj])
+    rotation = rotation.reshape(3, 3)
+    inertia = rotation @ np.diag(model.body_inertia[obj]) @ rotation.T
+    table = model.geom("table").id
+    friction = model.geom_friction[table, 0]
+    value = np.r_[
+        model.body_mass[obj],
+        inertia.reshape(-1),
+        model.body_ipos[obj],
+        friction,
+        friction,
+        model.opt.gravity,
+        model.geom_pos[table, 2] + model.geom_size[table, 2],
+        dt,
+    ]
+    return torch.as_tensor(value, device=device, dtype=torch.float32)
+
+
+def com_state(s, context):
+    """Native free-joint OP/OV are body origin; OW is body-frame angular velocity."""
+    offset = apply(s[..., OQ], context[..., 10:13])
+    omega = apply(s[..., OQ], s[..., OW])
+    return s[..., OP] + offset, s[..., OV] + torch.linalg.cross(omega, offset), omega
+
+
+def rigid_object(s, context, impulse, angular_impulse, dt, position_fraction=0.55):
+    """Integrate WORLD impulses about COM; store body origin and BODY angular speed."""
+    from ..rotations import matrix
+
+    cp, cv, omega = com_state(s, context)
+    old_velocity = cv
+    mass = context[..., :1].clamp_min(1e-5)
+    rb = matrix(s[..., OQ])
+    inertia_b = context[..., 1:10].reshape(*s.shape[:-1], 3, 3)
+    inertia_w = rb @ inertia_b @ rb.transpose(-1, -2)
+    momentum = (inertia_w @ omega.unsqueeze(-1)).squeeze(-1) + angular_impulse
+    cv = cv + context[..., 15:18] * dt + impulse / mass
+    # Fixed point midpoint angular velocity accounts for rotating non-spherical inertia.
+    omega_next = torch.linalg.solve(inertia_w, momentum.unsqueeze(-1)).squeeze(-1)
+    oq = s[..., OQ]
+    for _ in range(2):
+        oq = normalize(mul(exp(dt * (omega + omega_next) * 0.5), s[..., OQ]))
+        rn = matrix(oq)
+        iw = rn @ inertia_b @ rn.transpose(-1, -2)
+        omega_next = torch.linalg.solve(iw, momentum.unsqueeze(-1)).squeeze(-1)
+    offset = apply(oq, context[..., 10:13])
+    # Ten semi-implicit physics substeps give 0.55, rather than a whole control
+    # step of post-impulse velocity. This is exact for constant acceleration.
+    op = cp + dt * ((1 - position_fraction) * old_velocity + position_fraction * cv) - offset
+    ov = cv - torch.linalg.cross(omega_next, offset)
+    ow = apply(conj(oq), omega_next)
+    return op, oq, ov, ow
+
+
+HAND_DELTA_DIM = 36
+
+
+def integrate_hand(s, delta, action, dt=0.02, targets=None):
+    dv, dw, dqd, dp, dr, dq = torch.split(delta, (3, 3, 12, 3, 3, 12), -1)
+    v, w, qd = s[..., WV] + 0.2 * dv, s[..., WW] + 0.5 * dw, s[..., QD] + 2 * dqd
+    physical = torch.cat(
+        (
+            s[..., WP] + dt * v + 0.005 * dp,
+            normalize(mul(s[..., WQ], exp(dt * w + 0.02 * dr))),
+            s[..., Q] + dt * qd + 0.02 * dq,
+            v,
+            w,
+            qd,
+            s[..., 37:50],
+        ),
+        -1,
+    )
+    return with_targets(physical, action, targets)
 
 
 def features(s):

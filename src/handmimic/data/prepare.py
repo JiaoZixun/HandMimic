@@ -12,6 +12,8 @@ from .retarget import Retargeter
 from .geometry import closest_surface, surface_descriptor
 from ..robot import build_scene_xml
 from ..models import state as st
+from ..schema import CACHE_VERSION
+from .derived import derive_reference, geometry_assets
 
 
 def interpolate_pose(p, q, src, dst):
@@ -34,7 +36,11 @@ def prepare(cfg, names=None, limit=1, object_id=None, split="train"):
             out = cache / split / (name.replace("/", "__") + ".npz")
             if out.exists():
                 with np.load(out) as cached:
-                    if int(cached["version"]) == 1 and abs(float(cached["dt"]) - cfg.dt) < 1e-8:
+                    if (
+                        int(cached["version"]) == CACHE_VERSION
+                        and int(cached.get("derived_revision", 0)) == 2
+                        and abs(float(cached["dt"]) - cfg.dt) < 1e-8
+                    ):
                         reports.append(dict(name=name, path=str(out), reused=True))
                         print(json.dumps(reports[-1]), flush=True)
                         continue
@@ -66,6 +72,7 @@ def prepare(cfg, names=None, limit=1, object_id=None, split="train"):
                     trimesh.Trimesh(v, f).export(path)
                     hulls.append(path)
             build_scene_xml(hulls, output=objdir / "scene.xml")
+            geometry_assets(mesh, objdir, cfg.seed)
             hand = r(d["joints"])
             src = np.arange(len(hand)) / 30.0
             dst = np.arange(0, src[-1] + 1e-8, cfg.dt)
@@ -99,20 +106,24 @@ def prepare(cfg, names=None, limit=1, object_id=None, split="train"):
                 [env.reset_clearance(torch.tensor(x), hand_only=True) for x in s], np.float32
             )
             env.close()
-            np.savez_compressed(
-                out,
-                version=1,
-                states=s,
-                anchors=anchors,
-                contacts=contact,
-                phase=phase,
-                clearance=clearance,
-                object_id=oid,
-                dt=cfg.dt,
-                source=name,
-                source_start=d["source_start"],
-                world_T_camera=d["world_T_camera"],
+            derived = derive_reference(
+                dict(
+                    version=CACHE_VERSION,
+                    states=s,
+                    anchors=anchors,
+                    contacts=contact,
+                    phase=phase,
+                    clearance=clearance,
+                    object_id=oid,
+                    dt=cfg.dt,
+                    source=name,
+                    source_start=d["source_start"],
+                    world_T_camera=d["world_T_camera"],
+                ),
+                objdir / "scene.xml",
+                cfg.dt,
             )
+            np.savez_compressed(out, **derived)
             report = dict(
                 name=name,
                 path=str(out),

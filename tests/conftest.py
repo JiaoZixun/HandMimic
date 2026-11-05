@@ -5,7 +5,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import pytest
 import trimesh
+import torch
 from handmimic.robot import build_scene_xml
+
+torch.set_num_threads(2)
 
 
 @pytest.fixture

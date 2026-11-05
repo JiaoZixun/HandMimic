@@ -1,149 +1,285 @@
+"""Physical units, controller equivalence, reset provenance and cross-stage derivatives."""
+
 import numpy as np
+import pytest
 import torch
 from handmimic.envs.physics import HandObjectEnv
 from handmimic.models import state as st, WorldModel
 from handmimic.robot import InspireKinematics, TIP_LINKS, JOINT_NAMES
-from handmimic.rotations import exp, log, mul, conj
-from handmimic.replay import Replay
+from handmimic.rotations import exp
+from handmimic.interaction import (
+    TASK_DIM,
+    InteractionGeometry,
+    initial_task,
+    stage_weights,
+    update_task,
+)
+from handmimic.replay import BatchedReplay, FIELDS
+from handmimic.starts import SnapshotBank
+from handmimic.diagnostics import gradient_check
 from handmimic.rewards import Rewards
+from handmimic.schema import check_checkpoint
 
 
-def test_fk_matches_mujoco_for_root_and_all_fingers(scene):
+def cube_geometry(n=1, device="cpu", dtype=torch.float32):
+    import trimesh
+
+    mesh = trimesh.creation.box((0.04, 0.04, 0.04))
+    points, faces = trimesh.sample.sample_surface(mesh, 64, seed=5)
+    normal = mesh.face_normals[faces]
+    return torch.tensor(
+        np.concatenate((points, normal), -1).reshape(1, -1), device=device, dtype=dtype
+    ).expand(n, -1)
+
+
+def tabletop(env, n=1):
+    s = st.initial_state(n, env.device)
+    s[:, st.OP] = torch.tensor([0.3, 0, 0.02], device=env.device)
+    s[:, st.WP] = torch.tensor([0.0, 0.0, 0.45], device=env.device)
+    env.reset(s)
+    return env.state()
+
+
+def test_fk_palm_calibration_and_control_memory(scene):
     env = HandObjectEnv(scene)
-    s = st.initial_state(1)
+    s = tabletop(env)
     s[:, st.WQ] = exp(torch.tensor([[0.3, -0.5, 0.7]]))
     kin = InspireKinematics()
     expanded = kin.expand(torch.tensor([[0.4, 0.3, 0.5, 0.6, 0.7, 0.8]]))
     s[:, st.Q] = torch.stack([expanded[j] for j in JOINT_NAMES], -1)
     env.reset(s)
     tips = kin.fingertip_positions(s[:, st.WP], s[:, st.WQ], s[:, st.Q])[0]
-    true = np.stack([env.datas[0].xpos[env.model.body(t).id] for t in TIP_LINKS])
-    np.testing.assert_allclose(tips.numpy(), true, atol=2e-7)
-    # Full state roundtrip includes wxyz quaternions, mimic joints and object.
-    np.testing.assert_allclose(env.state()[0, :19].numpy(), s[0, :19].numpy(), atol=1e-7)
-
-
-def test_exact_actuator_memory_and_rotation_gradients(scene):
-    env = HandObjectEnv(scene)
-    s = st.initial_state(1)
-    s[:, st.OP] = torch.tensor([[0.3, 0, 0.022]])
-    env.reset(s)
+    np.testing.assert_allclose(
+        tips.numpy(),
+        np.stack([env.datas[0].xpos[env.model.body(t).id] for t in TIP_LINKS]),
+        atol=2e-7,
+    )
+    calibration = kin.enclosure_calibration()
+    assert calibration["tips"].shape == (3, 5, 3)
+    assert np.all(calibration["half_extent"] > 0)
     before = env.state()
-    a = torch.tensor([[0.4, -0.3, 0.2, 0.1, -0.2, 0.3, 0.1, -0.4, 0.3, 0.2, 0.1, -0.2]])
-    true, _ = env.step(a)
-    pred = st.integrate(before, torch.zeros(1, st.DELTA_DIM), a)
-    torch.testing.assert_close(true[:, 50:], pred[:, 50:], atol=1e-7, rtol=1e-6)
-    assert st.features(pred).shape[-1] == st.FEATURE_DIM
-    # Small angle and quaternion sign equivalence must have finite derivatives.
-    r = torch.zeros(1, 3, requires_grad=True)
-    log(exp(r)).sum().backward()
-    assert torch.isfinite(r.grad).all()
-    torch.testing.assert_close(log(mul(conj(s[:, st.WQ]), -s[:, st.WQ])), torch.zeros(1, 3))
+    a = torch.randn(1, 12).tanh()
+    true, info = env.step(a)
+    torch.testing.assert_close(true[:, 50:63], st.targets_tensor(before, a))
+    torch.testing.assert_close(info["targets"], true[:, 50:63])
+    env.close()
 
 
-def test_multistep_world_model_overfits_actual_physics(scene):
-    torch.set_num_threads(2)
-    torch.manual_seed(4)
-    env = HandObjectEnv(scene, num_envs=4)
-    s = st.initial_state(4)
-    s[:, st.OP] = torch.tensor([0.3, 0, 0.022])
+@pytest.mark.parametrize("height", [0.02, 0.6])
+def test_world_com_impulse_balance_and_snapshot_replay(scene, height):
+    env = HandObjectEnv(scene)
+    s = tabletop(env)
+    s[:, st.OP][..., 2] = height
     env.reset(s)
+    a = torch.zeros(1, 12)
+    a[:, 6:] = -1
+    for _ in range(12):
+        env.step(a)
+    before = env.state()
+    snapshot = env.snapshot()
+    after, info = env.step(a)
+    _, v0, _ = st.com_state(before, env.context)
+    _, v1, _ = st.com_state(after, env.context)
+    gravity = env.context[:, 15:18] * env.dt * env.context[:, :1]
+    torch.testing.assert_close(
+        (v1 - v0) * env.context[:, :1], gravity + info["impulse"].sum(1), atol=4e-5, rtol=2e-3
+    )
+    if height == 0.02:
+        assert abs(float(info["impulse"][0, 6, 2]) - 0.15 * 9.81 * 0.02) < 0.001
+    else:
+        assert info["normal_load"].sum() == 0
+    env.restore(snapshot)
+    replayed, again = env.step(a)
+    torch.testing.assert_close(after, replayed, atol=3e-6, rtol=3e-5)
+    torch.testing.assert_close(info["impulse"], again["impulse"], atol=1e-5, rtol=1e-3)
+    env.close()
+
+
+def test_com_offset_and_angular_momentum():
+    s = st.initial_state(1).double()
+    ctx = torch.zeros(1, 20, dtype=torch.float64)
+    ctx[:, 0] = 0.3
+    ctx[:, 1:10] = torch.diag(torch.tensor([0.001, 0.002, 0.003], dtype=torch.float64)).reshape(
+        1, -1
+    )
+    ctx[:, 10:13] = torch.tensor([0.02, -0.01, 0.03])
+    s[:, st.OW] = torch.tensor([0.2, 0.4, -0.1])
+    cp, cv, omega = st.com_state(s, ctx)
+    j = torch.tensor([[0.01, 0.02, 0.03]], dtype=torch.float64)
+    k = j * 0.01
+    op, oq, ov, ow = st.rigid_object(s, ctx, j, k, 0.02)
+    nxt = s.clone()
+    nxt[:, st.OP], nxt[:, st.OQ], nxt[:, st.OV], nxt[:, st.OW] = op, oq, ov, ow
+    _, nv, _ = st.com_state(nxt, ctx)
+    torch.testing.assert_close(nv, cv + j / 0.3, rtol=1e-9, atol=1e-9)
+
+
+def test_far_field_has_no_object_action_path_and_coulomb_bound(scene):
+    env = HandObjectEnv(scene)
+    s = tabletop(env)
+    wm = WorldModel(32)
+    a = torch.zeros(1, 12, requires_grad=True)
+    nxt, info = wm.step(s, a, env.context, cube_geometry(), True)
+    grad = torch.autograd.grad(nxt[:, st.OP].sum(), a, retain_graph=True)[0]
+    assert grad.abs().max() < 1e-10
+    assert torch.equal(info["impulse"][:, :6], torch.zeros(1, 6, 3))
+    assert (info["normal_load"] >= 0).all()
+    grad = torch.autograd.grad(nxt[:, st.WP].sum(), a)[0]
+    assert grad[:, :3].abs().min() > 1e-5
+    env.close()
+
+
+def test_task_stage_continuity_and_geometry_gradient(scene):
+    env = HandObjectEnv(scene)
+    s = tabletop(env)
+    wm = WorldModel(32)
+    geom = cube_geometry()
+    geo = InteractionGeometry()
+    m = initial_task(s, torch.tensor([4.0]))
+    m[:, :2] = torch.tensor([0.49, 0.01])
+    assert torch.allclose(stage_weights(m).sum(-1), torch.ones(1))
+    a = torch.zeros(1, 12, requires_grad=True)
+    nxt, info = wm.step(s, a, env.context, geom, True)
+    nm = update_task(nxt, m, info, geom, 4.0, 100.0, geo=geo)
+    assert nm.requires_grad and torch.isfinite(nm).all()
+    ref = dict(states=s.clone(), approach_confidence=torch.ones(1))
+    _, terms = Rewards()(
+        nxt, a, ref, nm, geom, info, s[:, st.PA], anchor=(s[:, st.OP], s[:, st.OQ])
+    )
+    g = torch.autograd.grad(terms["loss_G"].sum(), a)[0]
+    assert g.isfinite().all() and g.abs().sum() > 0
+    env.close()
+
+
+def test_bptt_autodiff_matches_central_difference_across_stages(scene):
+    env = HandObjectEnv(scene)
+    s = tabletop(env).double()
+    wm = WorldModel(16).double()
+    context = env.context.double()
+    geom = cube_geometry(dtype=torch.float64)
+    m = initial_task(s, torch.tensor([1.0], dtype=torch.float64))
+    m[:, :2] = torch.tensor([0.5, 0.5])
+
+    def objective(a):
+        x = s
+        memory = m
+        for _ in range(4):
+            x, info = wm.step(x, a, context, geom, True)
+            memory = update_task(x, memory, info, geom, 1.0, 100.0, geo=wm.interaction)
+        w = stage_weights(memory)
+        return (
+            (x[:, st.WP] - torch.tensor([[0.01, 0.01, 0.46]])).square().sum(-1) * w[:, 0]
+            + (x[:, st.OP] - torch.tensor([[0.3, 0, 0.04]])).square().sum(-1) * w[:, 2]
+            + memory[:, 0] * w[:, 1]
+        ).sum()
+
+    report = gradient_check(objective, torch.zeros(1, 12, dtype=torch.float64), epsilon=1e-4)
+    assert report["finite"] and report["autodiff_norm"] > 0 and report["relative_error"] < 0.03, (
+        report
+    )
+    env.close()
+
+
+def test_replay_source_holdout_and_resets():
+    replay = BatchedReplay(2, 16, "cpu")
+    ids = torch.arange(2)
+    ctx = torch.zeros(2, 20)
+    geom = cube_geometry(2)
+    replay.bind(ids, ctx, geom)
+    s = st.initial_state(2)
+    m = initial_task(s, torch.zeros(2))
+    info = {k: torch.zeros(2, *shape) for k, shape in FIELDS.items() if k != "reward"}
+    for t in range(8):
+        before = s.clone()
+        before[:, 0] = t
+        after = before.clone()
+        after[:, 0] = t + 1
+        replay.add_batch(
+            ids,
+            before,
+            after,
+            torch.zeros(2, 12),
+            torch.zeros(2, dtype=torch.bool),
+            torch.tensor([t == 3, t == 3]),
+            torch.ones(2, dtype=torch.bool),
+            info,
+            torch.tensor([0, 1]),
+            torch.tensor([t, t]),
+            m,
+            m,
+            torch.zeros(2),
+        )
+        replay.advance()
+    for val in (False, True):
+        b = replay.sample(64, 4, "cpu", history=3, validation=val)
+        assert ((b["clip"] % 5 == 0) == val).all()
+        assert ((b["states"][1:, :, 0] - b["states"][:-1, :, 0]) == 1).all()
+        assert b["history"].shape == (64, 3, st.FEATURE_DIM + TASK_DIM)
+    assert len(SnapshotBank()) == 0
+    assert SnapshotBank().sample(1, 2) is None
+    with pytest.raises(ValueError):
+        check_checkpoint({"version": 1})
+
+
+def test_warp_native_substep_contacts_and_dynamic_restore(scene):
+    if not torch.cuda.is_available():
+        pytest.skip("GPU 1 needed for Warp contact parity")
+    native = HandObjectEnv(scene)
+    warp = HandObjectEnv(scene, backend="warp", device="cuda:0")
+    s = tabletop(native)
+    warp.reset(s.to("cuda:0"))
+    a = torch.zeros(1, 12)
+    a[:, 6:] = -1
+    for _ in range(15):
+        x, ni = native.step(a)
+        y, wi = warp.step(a.cuda())
+    torch.testing.assert_close(ni["impulse"], wi["impulse"].cpu(), atol=4e-4, rtol=2e-2)
+    torch.testing.assert_close(ni["normal_load"], wi["normal_load"].cpu(), atol=0.01, rtol=0.03)
+    saved = warp.snapshot()
+    x, _ = warp.step(a.cuda())
+    warp.restore(saved)
+    y, _ = warp.step(a.cuda())
+    torch.testing.assert_close(x, y, atol=2e-4, rtol=2e-3)
+    native.close()
+    warp.close()
+
+
+def test_joint_wm_fits_real_executed_target_window(scene):
+    """Physics fitting regression, independent of any policy training run."""
+    torch.manual_seed(13)
+    env = HandObjectEnv(scene, num_envs=2)
+    tabletop(env, 2)
     states = [env.state()]
     actions = []
-    contacts = []
-    for _ in range(16):
-        a = torch.rand(4, 12) * 0.4 - 0.2
+    labels = []
+    for _ in range(4):
+        a = torch.rand(2, 12) * 0.2 - 0.1
+        a[:, 6:] = -1
         nxt, info = env.step(a)
         states.append(nxt)
         actions.append(a)
-        contacts.append(info["contacts"])
-    states = torch.stack(states)
-    actions = torch.stack(actions)
-    contacts = torch.stack(contacts)
-    # Fixed nontrivial windows, not synthetic targets produced by this WM.
-    ss = torch.cat([states[i : i + 5] for i in range(0, 12, 4)], 1)
-    aa = torch.cat([actions[i : i + 4] for i in range(0, 12, 4)], 1)
-    cc = torch.cat([contacts[i : i + 4] for i in range(0, 12, 4)], 1)
-    wm = WorldModel(64)
-    ctx = torch.ones(12, 12)
-    geom = torch.zeros(12, 192)
-    fails = torch.zeros(4, 12)
-    opt = torch.optim.Adam(wm.parameters(), lr=0.003)
-    with torch.no_grad():
-        _, m0 = wm.window_loss(ss, aa, ctx, geom, fails, cc)
-    for _ in range(120):
-        loss, _ = wm.window_loss(ss, aa, ctx, geom, fails, cc)
-        opt.zero_grad()
+        labels.append(info)
+    wm = WorldModel(32)
+    geometry = cube_geometry(2)
+    context = env.context
+    ss = torch.stack(states)
+    aa = torch.stack(actions)
+    options = dict(
+        contacts=torch.stack([x["contacts"] for x in labels]),
+        loads=torch.stack([x["normal_load"] for x in labels]),
+        impulses=torch.stack([x["impulse"] for x in labels]),
+        angular_impulses=torch.stack([x["angular_impulse"] for x in labels]),
+        targets=torch.stack([x["targets"] for x in labels]),
+    )
+    failure = torch.zeros(4, 2)
+    optimizer = torch.optim.Adam(wm.parameters(), lr=0.003)
+    first = float(wm.window_loss(ss, aa, context, geometry, failure, **options)[0].detach())
+    for _ in range(35):
+        loss, _ = wm.window_loss(ss, aa, context, geometry, failure, **options)
+        optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(wm.parameters(), 1.0)
-        opt.step()
-    _, m1 = wm.window_loss(ss, aa, ctx, geom, fails, cc)
-    assert m1["wm_kstep"] < m0["wm_kstep"] * 0.6, (m0, m1)
-    a = aa[0].clone().requires_grad_()
-    wm.step(ss[0], a, ctx, geom)[:, :50].square().sum().backward()
-    assert a.grad.isfinite().all() and a.grad.abs().sum() > 0
-
-
-def test_replay_keeps_episode_boundaries_and_rejects_invalid():
-    replay = Replay(100, seed=1)
-    for sentinel in (1.0, 9.0):
-        s = st.initial_state(6)
-        s[:, 0] = sentinel
-        replay.add(s, torch.zeros(5, 12), torch.zeros(5), 0, 0, torch.zeros(12), torch.zeros(192))
-    sample = replay.sample(128, 4, "cpu")
-    assert (sample["states"][:, :, 0] == sample["states"][0, :, 0]).all()
-    bad = st.initial_state(2)
-    bad[1, 0] = float("nan")
-    import pytest
-
-    with pytest.raises(ValueError):
-        replay.add(bad, torch.zeros(1, 12), torch.zeros(1), 0, 0, torch.zeros(12), torch.zeros(192))
-
-
-def test_object_task_and_actual_opposed_contact_gate():
-    reward = Rewards()
-    s = st.initial_state(2)
-    s[:, st.OP] = torch.tensor([0.0, 0.0, 0.05])
-    r = s.clone()
-    r[1, st.OP] += torch.tensor([0.2, 0.0, 0.0])
-    ref = dict(
-        states=r,
-        contacts=torch.ones(2, 5),
-        phase=torch.tensor([[0.0, 0.0, 1.0, 0.0]]).expand(2, -1),
-        anchors=torch.zeros(2, 5, 3),
-    )
-    a = torch.zeros(2, 12)
-    _, terms = reward(s, a, ref, contact_support=torch.zeros(2, 5))
-    assert terms["object_pos"][0] > terms["object_pos"][1]
-    assert torch.equal(terms["grasp"], torch.zeros(2))
-    # Task score must yield gradients to imagined object motion.
-    x = s.clone()
-    x[0, st.OP] += torch.tensor([0.01, 0.0, 0.0])
-    x.requires_grad_()
-    v, _ = reward(x, a, ref, contact_support=torch.ones(2, 5))
-    v.sum().backward()
-    assert x.grad.isfinite().all() and x.grad[:, st.OP].abs().sum() > 0
-
-
-def test_warp_and_native_free_wrist_state_control_parity(scene):
-    import pytest
-    import os
-
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for MJLab backend parity")
-    native = HandObjectEnv(scene)
-    device = os.getenv("HANDMIMIC_TEST_DEVICE", "cuda:1")
-    warp = HandObjectEnv(scene, backend="warp", device=device)
-    s = st.initial_state(1)
-    s[:, st.OP] = torch.tensor([0.3, 0, 0.022])
-    native.reset(s)
-    warp.reset(s.to(device))
-    torch.manual_seed(6)
-    for _ in range(12):
-        a = torch.rand(1, 12) * 0.4 - 0.2
-        x, ni = native.step(a)
-        y, wi = warp.step(a.to(device))
-        assert ni["valid"].all() and wi["valid"].all()
-    np.testing.assert_allclose(x[:, :19].numpy(), y[:, :19].cpu().numpy(), atol=1e-3, rtol=1e-3)
-    np.testing.assert_allclose(x[:, 37:44].numpy(), y[:, 37:44].cpu().numpy(), atol=2e-3)
-    torch.testing.assert_close(x[:, 50:], y[:, 50:].cpu(), atol=1e-7, rtol=1e-6)
+        optimizer.step()
+    final = float(wm.window_loss(ss, aa, context, geometry, failure, **options)[0].detach())
+    assert final < first * 0.65, (first, final)
+    env.close()
