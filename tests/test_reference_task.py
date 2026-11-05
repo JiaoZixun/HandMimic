@@ -65,6 +65,9 @@ def test_reference_is_c1_and_clock_has_gradient(cache):
         y = lib.at(ids, x)["states"][:, st.OP].sum()
         gradients.append(torch.autograd.grad(y, x)[0])
     torch.testing.assert_close(gradients[0], gradients[1], atol=2e-5, rtol=0.02)
+    endpoint = (lib.lengths[ids] - 1).float().requires_grad_()
+    final = lib.at(ids, endpoint)["states"][:, st.OP].sum()
+    torch.testing.assert_close(torch.autograd.grad(final, endpoint)[0], torch.zeros_like(endpoint))
     s = lib.clips[0]["approach_states"][:1]
     m = initial_task(s, lib.grasp_frames[:1])
     m[:, TAU] = 7.2

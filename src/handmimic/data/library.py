@@ -93,7 +93,7 @@ class MotionLibrary:
             v1 = (x[ids, after] - p0) * 0.5
             shape = (*u.shape, *([1] * (p0.ndim - u.ndim)))
             t = u.reshape(shape)
-            v0 = v0 * (k > 0).reshape(shape)
+            v0 = v0 * ((k > 0) & (k < lengths[ids] - 1)).reshape(shape)
             v1 = v1 * (nxt < lengths[ids] - 1).reshape(shape)
             if name not in ("states", "approach_states", "anchors"):
                 result = p0 + (p1 - p0) * t

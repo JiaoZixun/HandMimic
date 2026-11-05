@@ -20,13 +20,16 @@ class Rewards:
         fixed = torch.cat((s[..., :37], anchor[0], anchor[1], s[..., 44:]), -1)
         local = self.geometry.local(fixed, geometry)
         near = torch.exp(-(local["distance"] / 0.035).square())
-        thumb = (near[..., 0] + near[..., 5]) * 0.5
-        others = torch.stack((near[..., 1:5], near[..., 6:10]), -1).mean(-1)
+        thumb = near[..., [0, 5, 10]].mean(-1)
+        others = torch.stack((near[..., 1:5], near[..., 6:10], near[..., 11:15]), -1).mean(-1)
         other_weights = torch.softmax(others * 5, -1)
         other = (other_weights * others).sum(-1)
         normals = local["normal"]
-        thumb_normal = (normals[..., 0, :] + normals[..., 5, :]) * 0.5
-        other_normal = (other_weights[..., None] * normals[..., 1:5, :]).sum(-2)
+        thumb_normal = normals[..., [0, 5, 10], :].mean(-2)
+        grouped_normals = torch.stack(
+            (normals[..., 1:5, :], normals[..., 6:10, :], normals[..., 11:15, :]), -3
+        ).mean(-3)
+        other_normal = (other_weights[..., None] * grouped_normals).sum(-2)
         opposing_geometry = thumb * other * (0.5 - 0.5 * (thumb_normal * other_normal).sum(-1))
         hp = torch.exp(-((s[..., st.WP] - r[..., st.WP]) / 0.08).square().sum(-1))
         hr = torch.exp(-(log(mul(conj(r[..., st.WQ]), s[..., st.WQ])) / 0.8).square().sum(-1))
