@@ -22,6 +22,8 @@
 
 正式流水线在 `runs/contact_intent_002_master_chef_can_5k_20261106`，启动时记录当前工作树 checksum 与 dirty Git revision；提交后补充 `committed_source_revision.json`，逐文件核对训练源码与提交一致，不中断正式训练。源码直接从仓库执行。
 
+当前进度（迭代 84）：81.1 万个环境步/每 10.2 分钟，约 8.2 秒/迭代；有限预算内已完成 35 次 Actor 更新。最近迭代对侧载荷占比 0.11%，认证承载为 0%，无无效仿真状态。测试表明 API 与小规模数值路径通过，但抓握门槛尚未达成。
+
 训练完成后流水线使用同一个 final checkpoint 对 train/val/test 做闭环评估、物理诊断与视频。视频失败单独记警告，不阻断后续 split 的数值评估。评估 JSON 增加首次接触、对侧、卸载、0.12 s 承载、2 s 抓持及六路动作饱和度和失败原因。
 
 本记录描述实现、配置及已经执行的检查；5000 次训练和最终评估的完成状态以运行目录的 `training_result.json`、`pipeline_status.json` 及评估报告为准。
