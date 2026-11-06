@@ -13,6 +13,11 @@ from .schema import check_checkpoint
 from .rotations import log, mul, conj
 
 
+def legacy_pose_threshold_success(failed, raw_pos, raw_angle):
+    # NumPy comparisons return np.bool_, which json.dumps cannot serialize.
+    return bool(not failed and np.mean(raw_pos) < 0.04 and np.mean(raw_angle) < 0.4)
+
+
 @torch.no_grad()
 def carry_diagnostic(cfg, runner, actor, snapshot):
     """Only a real continuously certified carry state; never a reference lift pose."""
@@ -164,7 +169,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     if failed or complete or bool(runner.timeout()[0]):
                         break
                 grasp = longest * cfg.dt >= cfg.hold_seconds
-                legacy = not failed and np.mean(raw_pos) < 0.04 and np.mean(raw_angle) < 0.4
+                legacy = legacy_pose_threshold_success(failed, raw_pos, raw_angle)
                 report = dict(
                     clip=lib.paths[i],
                     object_id=oid,
