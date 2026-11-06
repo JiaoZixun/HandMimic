@@ -142,7 +142,7 @@ class ContactReader:
         self.peak = torch.maximum(self.peak, self.sub[..., 0])
         loaded = self.sub[..., 0] > float(self.env.model.body_mass[self.env.obj]) * 9.81 * 0.02
         self.fraction += loaded.float()
-        self.opposed += (loaded[:, 0] & loaded[:, 1:6].any(-1)).float()
+        self.opposed += (loaded[:, 0] & loaded[:, 1:5].any(-1)).float()
         self.hand_table += self.extra[:, 0]
         self.penetration = torch.maximum(self.penetration, self.extra[:, 1])
         self.steps += 1

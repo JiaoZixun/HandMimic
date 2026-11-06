@@ -2,7 +2,7 @@
 
 ## 实验边界
 
-本实验只使用 DexYCB 的 `002_master_chef_can`，仓库中的对象编号是 `object_id=1`。训练使用 train split 的 20 条轨迹；val 只有 1 条，只用于检查阶段门槛；最终 test 使用 test split 的 4 条轨迹。test 轨迹和 test 标签不能进入训练 replay、接触候选库、奖励标定或超参数选择。
+本实验只使用 DexYCB 的 `002_master_chef_can`，仓库中的对象编号是 `object_id=1`。训练使用 train split 的 20 条轨迹；新缓存 val 有 2 条，只用于检查阶段门槛；最终 test 使用 test split 的 4 条轨迹。test 轨迹和 test 标签不能进入训练 replay、接触候选库、奖励标定或超参数选择。
 
 当前缓存审计已经确认：train 的 20 条轨迹和 test 的 4 条轨迹都有逐帧软的“拇指 + 其他手指”接触几何信号；但现有 `hint_confidence` 过滤后，train 只有 8/20 条和 test 只有 2/4 条仍有同时高置信窗口。这个过滤把 HOI 几何提示和机器人重定向可达性混在一起，不能作为接触意图的唯一门槛。审计文件保存在 `runs/analysis_contact_intent_002_20261106/data_audit.json`，不纳入 Git。
 
@@ -97,7 +97,7 @@ paths:
 object_id: 1                 # 002_master_chef_can
 device: cuda:1               # scripts/hm 会隔离为逻辑 cuda:0
 backend: warp
-num_envs: 256
+num_envs: 2048
 iterations: 5000
 collect_steps: 8
 wm_updates: 4
@@ -127,7 +127,7 @@ model_variant: contact_rigid
 run_dir: runs/contact_intent_002_master_chef_can_5k_20261106
 ```
 
-256 环境、8 步采集和较小 WM batch 用于缩短单次迭代；5,000 次仍有约 1,024 万真实环境转移。旧版 441 次迭代约 3 小时；新配置的前 100 次实际吞吐用于估算总时长，不能预先承诺固定墙钟时间。吞吐不足时先记录调整并降低环境数、WM 更新数或 batch，不能减少 5,000 次更新或改变对象/split。训练中将近物课程比例从 40% 降至 15%，桌面首帧比例从 30% 升至 70%，避免课程起点伪造最终成功；这些比例要实现成显式可记录的调度，现有 `Runner.reset()` 的固定比例不能直接满足该计划。
+2048 环境、8 步采集，每轮 16,384 个环境转移；5,000 次共有 81,920,000 个环境转移。旧版 441 次迭代约 3 小时；新配置的前 100 次实际吞吐用于估算总时长，不能预先承诺固定墙钟时间。吞吐不足时先记录调整并降低环境数、WM 更新数或 batch，不能减少 5,000 次更新或改变对象/split。训练中将近物课程比例从 40% 降至 15%，桌面首帧比例从 30% 升至 70%，避免课程起点伪造最终成功；这些比例要实现成显式可记录的调度，现有 `Runner.reset()` 的固定比例不能直接满足该计划。
 
 ## 执行顺序
 
@@ -135,7 +135,7 @@ run_dir: runs/contact_intent_002_master_chef_can_5k_20261106
 2. **不做独立 smoke 训练。** 先运行 Python 编译、`scripts/test -q`、意图字段/patch 平滑/奖励边界/JSON 报告单元测试；测试必须证明无接触时物理奖励为零、单指接触不能产生 `L_opp`、距离进展的静止状态增量为零、NaN/穿透会惩罚。
 3. **启动 5,000 次正式 run。** 使用物理 GPU 1、共享 `/data1/jiaozx/DexEffect/.venv/bin/python` 和当前 Git 工作树；生成 source manifest、数据 hash、Git revision、requested config。禁止使用 test clip 采样接触候选或 replay。
 4. **中途诊断。** 在完成 250、500、1000、2500、5000 次更新时保存 checkpoint 和指标，检查动作分布、单侧接触、真实对侧、卸载和短时离桌是否依次出现。仅学习指标落后时仍继续完成 5,000 次，并如实报告失败；只有发现数据错分、物理接触标签错算、NaN 或仿真不稳定等有效性问题才暂停修复，修复后用新 run 完整重跑 5,000 次。中途 checkpoint 不能冒充最终结果。
-5. **固定同一 checkpoint 做评估。** 对 train 全部 20 条、val 1 条、test 全部 4 条从桌面静态起点评估；另列近物快照诊断，不把快照成功并入桌面成功率。生成 `eval_train`、`eval_test`、`physics_train`、`physics_test`、视频和 reward breakdown。
+5. **固定同一 checkpoint 做评估。** 对 train 全部 20 条、val 2 条、test 全部 4 条从桌面静态起点评估；另列近物快照诊断，不把快照成功并入桌面成功率。生成 `eval_train`、`eval_test`、`physics_train`、`physics_test`、视频和 reward breakdown。
 
 ## 验收指标与消融
 
@@ -157,7 +157,7 @@ run_dir: runs/contact_intent_002_master_chef_can_5k_20261106
 scripts/hm prepare --config configs/contact_intent_002_master_chef_can_5k.yaml --split train --object-id 1 --limit 100
 scripts/hm prepare --config configs/contact_intent_002_master_chef_can_5k.yaml --split val   --object-id 1 --limit 100
 scripts/hm prepare --config configs/contact_intent_002_master_chef_can_5k.yaml --split test  --object-id 1 --limit 100
-scripts/train_then_evaluate.py \
+/data1/jiaozx/DexEffect/.venv/bin/python scripts/train_then_evaluate.py \
   --config configs/contact_intent_002_master_chef_can_5k.yaml \
   --run-dir runs/contact_intent_002_master_chef_can_5k_20261106 \
   --minutes 0

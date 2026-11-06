@@ -165,7 +165,7 @@ class WorldModel(nn.Module):
         angular = torch.stack(angular, -2)
         load = torch.stack(loads, -1)
         probability = torch.stack(probabilities, -1)
-        opposed = probability[..., 0] * (1 - (1 - probability[..., 1:6]).prod(-1))
+        opposed = probability[..., 0] * (1 - (1 - probability[..., 1:5]).prod(-1))
         return dict(
             normal_load=load,
             contacts=probability,

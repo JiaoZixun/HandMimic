@@ -49,7 +49,7 @@ def dynamics_report(wm, batch, horizons=(1, 4, 8, 32)):
             # Static examples can verify absolute accuracy, but cannot alone
             # validate a causal contact response. Expose that distinction.
             static = float((true[mask, st.OP] - states[0, mask, st.OP]).norm(dim=-1).mean()) < 0.001
-            trust = torch.exp(-normalized).item() if (beats or static) else 0.0
+            trust = torch.exp(-normalized).item() if (beats or (static and name in ("all", "approach", "no_contact"))) else 0.0
             result[name] = dict(
                 count=int(mask.sum()),
                 object_position_rmse_m=rmse(e),
@@ -148,7 +148,8 @@ def gradient_check(function, action, epsilon=1e-3):
     """Compare one scalar task rollout against central differences, all action DOFs."""
     a = action.detach().clone().requires_grad_()
     value = function(a)
-    grad = torch.autograd.grad(value, a)[0]
+    grad = torch.autograd.grad(value, a, allow_unused=True)[0] if value.requires_grad else None
+    grad = torch.zeros_like(a) if grad is None else grad
     numeric = torch.zeros_like(a)
     for i in range(a.numel()):
         plus = a.detach().clone()
@@ -212,7 +213,10 @@ def evaluate_dynamics(cfg, checkpoint, split="test", worlds=32, steps=128, initi
             runner.advance(nxt, info)
             failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
             done = failed | runner.timeout()
-            rr, _ = reward(nxt, a, ref, runner.task, runner.geometry, info, s[:, st.PA])
+            rr, _ = reward(nxt, a, ref, runner.task, runner.geometry, info, s[:, st.PA],
+                           before=s, previous_info=runner.last_info)
+            for key in ("normal_load", "impulse", "slip", "clearance"):
+                runner.last_info[key] = info[key].clone()
             replay.add_batch(
                 ids,
                 s,
@@ -264,8 +268,10 @@ def evaluate_dynamics(cfg, checkpoint, split="test", worlds=32, steps=128, initi
                             state = b["states"][0, idx].detach()
                             memory = b["tasks"][0, idx].detach()
                             values = state.new_zeros(())
+                            previous_info = None
                             for t in range(h):
                                 a = first_action if t == 0 else b["actions"][t, idx].detach()
+                                before = state
                                 state, signal = wm.step(
                                     state, a, b["context"][idx], b["geometry"][idx], True
                                 )
@@ -282,7 +288,9 @@ def evaluate_dynamics(cfg, checkpoint, split="test", worlds=32, steps=128, initi
                                     wm.interaction,
                                 )
                                 ref = lib.reference(b["clip"][idx], memory)
-                                _, term = reward(state, a, ref, memory, b["geometry"][idx], signal)
+                                _, term = reward(state, a, ref, memory, b["geometry"][idx], signal,
+                                                 before=before, previous_info=previous_info)
+                                previous_info = signal
                                 values = values + term["loss_C" if column == 1 else "loss_G"].sum()
                             return values
 

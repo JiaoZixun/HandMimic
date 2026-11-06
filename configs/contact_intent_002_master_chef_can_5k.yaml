@@ -1,0 +1,33 @@
+paths:
+  cache: artifacts/contact_intent_002_20261106
+object_id: 1
+device: cuda:1
+backend: warp
+num_envs: 2048
+iterations: 5000
+collect_steps: 8
+wm_updates: 4
+actor_updates: 1
+batch_size: 512
+wm_batch_size: 512
+actor_batch_size: 512
+wm_window: 8
+horizon: 16
+future_frames: 8
+history: 3
+hidden: 512
+gpu_replay: true
+replay_steps: 512
+warmup_iterations: 50
+ramp_iterations: 500
+dynamic_starts: true
+carry_starts: false
+certify_steps: 6
+lift_clearance: 0.012
+max_slip: 0.05
+checkpoint_every: 100
+wall_checkpoint_minutes: 10
+response_every: 50
+gradient_every: 50
+model_variant: contact_rigid
+run_dir: runs/contact_intent_002_master_chef_can_5k_20261106

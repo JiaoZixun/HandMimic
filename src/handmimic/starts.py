@@ -13,7 +13,7 @@ class SnapshotBank:
         return min(self.clock, self.capacity)
 
     @torch.no_grad()
-    def add(self, env, ids, clip, frame, task, history, stage):
+    def add(self, env, ids, clip, frame, task, history, stage, probe_type=None):
         if not len(ids):
             return
         snap = env.snapshot(ids)
@@ -23,6 +23,7 @@ class SnapshotBank:
             task=task[ids],
             history=history[ids],
             stage=torch.full_like(ids, stage),
+            probe_type=torch.zeros_like(ids) if probe_type is None else probe_type[ids],
         )
         if self.data is None:
             self.data = {
@@ -54,7 +55,7 @@ def bearing_certificate(info, minimum_clearance=0.012, max_slip=0.05):
     table = info["impulse"][..., 6, 2]
     dt = info.get("dt", 0.02)
     loaded = info["normal_load"]
-    opposing = (loaded[..., 0] > 0.05 * weight) & (loaded[..., 1:6].amax(-1) > 0.05 * weight)
+    opposing = (loaded[..., 0] > 0.05 * weight) & (loaded[..., 1:5].amax(-1) > 0.05 * weight)
     active = (loaded[..., :6] > 0.02 * weight[..., None]).float()
     slip = (info["slip"][..., :6] * active).sum(-1) / active.sum(-1).clamp_min(1)
     return (

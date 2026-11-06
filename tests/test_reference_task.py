@@ -152,4 +152,11 @@ def test_runner_static_bank_and_targets_are_versioned(cache):
     with np.load(cache / "train/0.npz") as d:
         assert int(d["version"]) == CACHE_VERSION
         assert "raw_states" in d and "swept_clearance" in d
+        for name, shape in (("intent_anchor", (20, 5, 3)),
+                            ("intent_normal", (20, 5, 3)),
+                            ("intent_radius", (20, 5)),
+                            ("intent_confidence", (20, 5)),
+                            ("intent_phase", (20, 4)),
+                            ("intent_opposition", (20,))):
+            assert d[name].shape == shape
         assert not bool(d["effect_spatial_modified"])

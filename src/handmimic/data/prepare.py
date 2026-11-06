@@ -38,7 +38,7 @@ def prepare(cfg, names=None, limit=1, object_id=None, split="train"):
                 with np.load(out) as cached:
                     if (
                         int(cached["version"]) == CACHE_VERSION
-                        and int(cached.get("derived_revision", 0)) == 2
+                        and int(cached.get("derived_revision", 0)) == 3
                         and abs(float(cached["dt"]) - cfg.dt) < 1e-8
                     ):
                         reports.append(dict(name=name, path=str(out), reused=True))

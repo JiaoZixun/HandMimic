@@ -96,9 +96,10 @@ class InteractionGeometry:
         )
 
 
-TASK_DIM = 8
+TASK_DIM = 11
 N, B, TAU, ELAPSED, STABLE = 0, 1, 2, 3, 4
 ANCHOR = slice(5, 8)
+MODE, KAPPA, STREAK = 8, 9, 10  # hard A/G/C; intent progress; consecutive bearing steps
 
 
 def initial_task(s, grasp_frame):
@@ -109,21 +110,31 @@ def initial_task(s, grasp_frame):
 
 
 def stage_weights(m):
-    n, b = m[..., N], m[..., B]
-    return torch.stack(((1 - b) * (1 - n), (1 - b) * n, b), -1)
+    return torch.nn.functional.one_hot(m[..., MODE].detach().long().clamp(0, 2), 3).to(m.dtype)
 
 
 def policy_features(s, m):
     # Clock/elapsed have bounded scale; anchor is relative rather than world position.
     return torch.cat(
-        (st.features(s), m[..., :2], m[..., 2:5] / 100, m[..., ANCHOR] - s[..., st.OP]), -1
+        (st.features(s), m[..., :2], m[..., 2:5] / 100, m[..., ANCHOR] - s[..., st.OP],
+         m[..., MODE:MODE + 1] / 2, m[..., KAPPA:KAPPA + 1], m[..., STREAK:STREAK + 1] / 6), -1
     )
 
 
-def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=None):
+def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=None,
+                certify_steps=6, lift_clearance=0.012, max_slip=0.05):
     geo = geo or InteractionGeometry()
     enclosure, *_ = geo.enclosure(s, geometry=geometry)
-    n = m[..., N] + 0.2 * (enclosure - m[..., N])
+    from .starts import bearing_certificate
+
+    contact = signals["normal_load"][..., :5].amax(-1) > 0.02 * signals["weight"]
+    mode = m[..., MODE].detach()
+    mode = torch.where((mode < 0.5) & ((enclosure > 0.6) | contact), 1.0, mode)
+    certified = bearing_certificate(signals, lift_clearance, max_slip)
+    streak = torch.where(certified, m[..., STREAK] + 1, torch.zeros_like(m[..., STREAK]))
+    mode = torch.where((mode == 1) & (streak >= certify_steps), 2.0, mode)
+    mode = torch.where((mode == 2) & ~certified, 1.0, mode)
+    n = (mode >= 1).to(s.dtype)
     weight = signals["weight"].clamp_min(0.01)
     hand_support = signals["impulse"][..., :6, 2].sum(-1) / (weight * dt)
     unload = 1 - signals["impulse"][..., 6, 2] / (weight * dt)
@@ -134,13 +145,13 @@ def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=No
     slip = torch.exp(-(speed / 0.08).square())
     support = smoothstep(hand_support / 0.7) * smoothstep(unload / 0.8)
     bearing = signals["opposed"] * support * clearance * slip
-    b = m[..., B] + 0.15 * (bearing - m[..., B])
-    # No integer indexing in the differentiable task clock. Fixed endpoints are
-    # enforced by the C1 reference interpolator; progress is never reset on slip.
-    rate = smoothstep(b / 0.7)
+    b = (mode == 2).to(s.dtype)
+    # The demonstration clock is frozen throughout G and after any lost grasp.
+    rate = b
     tau = m[..., TAU] + rate
     tau = end_frame - (end_frame - tau).clamp_min(0)  # endpoint only, outside normal region
-    stable = (m[..., STABLE] + dt) * bearing
+    stable = torch.where(certified, m[..., STABLE] + dt, torch.zeros_like(m[..., STABLE]))
+    kappa = torch.maximum(m[..., KAPPA], enclosure)
     return torch.cat(
         (
             n[..., None],
@@ -149,6 +160,9 @@ def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=No
             (m[..., ELAPSED] + 1)[..., None],
             stable[..., None],
             m[..., ANCHOR],
+            mode[..., None],
+            kappa[..., None],
+            streak[..., None],
         ),
         -1,
     )

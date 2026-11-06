@@ -101,6 +101,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 events = {}
                 ever_lifted = False
                 first_normal_speed = None
+                action_saturation = []
                 carry_start = None
                 for t in range(max_steps):
                     s = runner.env.state()
@@ -108,10 +109,14 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     ref = lib.reference(ids, m, 1)
                     goals = future_goals(lib, s, ids, m, cfg.future_frames)
                     a = policy_action(actor, s, runner.history, goals, runner.geometry, ref, task=m)
+                    action_saturation.append((a[0, 6:].abs() > 0.95).float().cpu().numpy())
                     nxt, info = runner.env.step(a)
                     info["dt"] = cfg.dt
                     runner.advance(nxt, info)
-                    rr, terms = reward(nxt, a, ref, runner.task, runner.geometry, info, s[:, st.PA])
+                    rr, terms = reward(nxt, a, ref, runner.task, runner.geometry, info, s[:, st.PA],
+                                       before=s, previous_info=runner.last_info)
+                    for key in ("normal_load", "impulse", "slip", "clearance"):
+                        runner.last_info[key] = info[key].clone()
                     bearing = bool(bearing_certificate(info, cfg.lift_clearance, cfg.max_slip)[0])
                     continuous = continuous + 1 if bearing else 0
                     longest = max(longest, continuous)
@@ -141,12 +146,15 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                         contact=float(info["contacts"][0, :6].max()) > 0,
                         opposed_clamp=simultaneous,
                         table_unloaded=(
+                            simultaneous
+                            and
                             float(info["impulse"][0, 6, 2])
                             < 0.15 * float(info["weight"][0]) * cfg.dt
                             and float(info["impulse"][0, :6, 2].sum())
                             > 0.45 * float(info["weight"][0]) * cfg.dt
                         ),
                         valid_lift=bearing,
+                        certified_012s=continuous >= cfg.certify_steps,
                         transport=float(runner.task[0, 1]) > 0.5,
                     )
                     for name, hit in conditions.items():
@@ -194,6 +202,12 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     first_contact_normal_speed_mps=first_normal_speed,
                     object_effect_spatial_modified=False,
                     final_clock_frames=float(runner.task[0, TAU]),
+                    finger_action_saturation=np.mean(action_saturation, axis=0).tolist(),
+                    failure_reason=("invalid_physics" if failed else
+                                    "timeout_without_opposition" if "opposed_clamp" not in events else
+                                    "timeout_without_unloading" if "table_unloaded" not in events else
+                                    "timeout_without_012s_bearing" if "certified_012s" not in events else
+                                    "lost_bearing_or_transport" if not complete else "success"),
                 )
                 report["carry_start_diagnostic"] = carry_diagnostic(cfg, runner, actor, carry_start)
                 if labels:
@@ -228,6 +242,11 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
             np.mean([r["legacy_pose_threshold_success"] for r in reports])
         ),
         failure_rate=float(np.mean([r["failed"] for r in reports])),
+        first_contact_rate=float(np.mean(["contact" in r["events"] for r in reports])),
+        opposed_load_rate=float(np.mean(["opposed_clamp" in r["events"] for r in reports])),
+        table_unload_rate=float(np.mean(["table_unloaded" in r["events"] for r in reports])),
+        bearing_012s_rate=float(np.mean(["certified_012s" in r["events"] for r in reports])),
+        finger_action_saturation=np.mean([r["finger_action_saturation"] for r in reports], axis=0).tolist(),
         certification=dict(
             lift_clearance_m=cfg.lift_clearance,
             max_slip_mps=cfg.max_slip,

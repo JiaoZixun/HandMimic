@@ -3,8 +3,7 @@ from torch import nn
 from .world_model import mlp
 from .state import FEATURE_DIM, GEOMETRY_DIM
 from ..interaction import TASK_DIM
-
-GOAL_DIM = 48  # wrist(9), fingers(6), object(9), hints(5+15 normals), stage(3), confidence
+from ..data.library import GOAL_DIM
 
 
 class Actor(nn.Module):
@@ -17,8 +16,7 @@ class Actor(nn.Module):
         )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
-        with torch.no_grad():
-            self.net[-1].bias[6:] = -1.5
+        # Zero residual keeps G finger targets away from either saturation end.
 
     def forward(self, history, goal, geometry):
         return torch.tanh(

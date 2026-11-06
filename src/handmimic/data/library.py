@@ -8,6 +8,9 @@ from ..rotations import apply, conj, log, mul, rot6d, normalize
 from ..schema import CACHE_VERSION
 from ..interaction import B, TAU, ELAPSED, stage_weights
 
+GOAL_PARTS = (3, 6, 6, 3, 6, 15, 15, 5, 5, 4, 1, 3, 1)
+GOAL_DIM = sum(GOAL_PARTS)
+
 
 class MotionLibrary:
     fields = (
@@ -21,6 +24,13 @@ class MotionLibrary:
         "hint_normals",
         "approach_confidence",
         "swept_clearance",
+        "intent_anchor",
+        "intent_normal",
+        "intent_radius",
+        "intent_confidence",
+        "intent_phase",
+        "intent_opposition",
+        "intent_patch",
     )
 
     def __init__(self, cache, split="train", object_id=None, device="cpu", correct_approach=True):
@@ -31,8 +41,8 @@ class MotionLibrary:
             with np.load(p) as d:
                 if object_id is not None and int(d["object_id"]) != object_id:
                     continue
-                if int(d["version"]) != CACHE_VERSION or int(d.get("derived_revision", 0)) != 2:
-                    raise ValueError(f"v2 references required: {p}; run hm upgrade-cache")
+                if int(d["version"]) != CACHE_VERSION or int(d.get("derived_revision", 0)) != 3:
+                    raise ValueError(f"v3 contact-intent references required: {p}; run hm prepare")
                 clip = {
                     k: torch.tensor(d[k], device=device, dtype=torch.float32) for k in self.fields
                 }
@@ -122,7 +132,8 @@ class MotionLibrary:
         effect = self.at(
             ids,
             memory[..., TAU] + offset * memory[..., B],
-            ("states", "hint_confidence", "hint_normals"),
+            ("states", "intent_anchor", "intent_normal", "intent_radius",
+             "intent_confidence", "intent_phase", "intent_opposition", "intent_patch"),
         )
         r = effect["states"]
         a = approach["approach_states"]
@@ -156,15 +167,20 @@ class MotionLibrary:
 def goal_features(s, reference):
     r = reference["states"]
     qi = conj(s[..., st.WQ])
+    approach = reference["stage"][..., 0:1]
     return torch.cat(
         (
-            apply(qi, r[..., st.WP] - s[..., st.WP]),
-            rot6d(mul(qi, r[..., st.WQ])),
-            r[..., st.Q][..., st.DRIVES.to(s.device)],
+            approach * apply(qi, r[..., st.WP] - s[..., st.WP]),
+            approach * rot6d(mul(qi, r[..., st.WQ])),
+            approach * r[..., st.Q][..., st.DRIVES.to(s.device)],
             apply(qi, r[..., st.OP] - s[..., st.WP]),
             rot6d(mul(qi, r[..., st.OQ])),
-            reference["hint_confidence"],
-            reference["hint_normals"].flatten(-2),
+            reference["intent_anchor"].flatten(-2),
+            reference["intent_normal"].flatten(-2),
+            reference["intent_radius"],
+            reference["intent_confidence"],
+            reference["intent_phase"],
+            reference["intent_opposition"][..., None],
             reference["stage"],
             reference["approach_confidence"][..., None],
         ),

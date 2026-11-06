@@ -22,6 +22,9 @@ def geometry_assets(mesh, root, seed=0):
         faces[i] = mesh.vertex_faces[vertex][mesh.vertex_faces[vertex] >= 0][0]
     np.save(root / "points.npy", points.astype(np.float32))
     np.save(root / "normals.npy", mesh.face_normals[faces].astype(np.float32))
+    np.savez_compressed(root / "surface_mesh.npz",
+                        vertices=np.asarray(mesh.vertices, np.float32),
+                        faces=np.asarray(mesh.faces, np.int32))
     sdf_path = root / "geometry_v2.npz"
     if not sdf_path.exists():
         import xml.etree.ElementTree as ET
@@ -66,6 +69,46 @@ def geometry_assets(mesh, root, seed=0):
         )
 
 
+def surface_patches(root, anchors, radii):
+    """Connected full-mesh neighborhoods; never average sparse points across sides."""
+    from scipy.spatial import cKDTree
+
+    root = Path(root)
+    with np.load(root / "surface_mesh.npz") as d:
+        mesh = trimesh.Trimesh(d["vertices"], d["faces"], process=False)
+    centers, normals = np.asarray(mesh.triangles_center), np.asarray(mesh.face_normals)
+    tree = cKDTree(centers)
+    nearest = tree.query(anchors.reshape(-1, 3))[1]
+    adjacency = [[] for _ in centers]
+    for a, b in mesh.face_adjacency:
+        adjacency[a].append(b)
+        adjacency[b].append(a)
+    patches, outward = [], []
+    for anchor, radius, first in zip(anchors.reshape(-1, 3), radii.reshape(-1), nearest):
+        seen, pending = {int(first)}, [int(first)]
+        while pending:
+            face = pending.pop()
+            for neighbor in adjacency[face]:
+                if neighbor not in seen and np.linalg.norm(centers[neighbor] - anchor) <= radius:
+                    if np.dot(normals[neighbor], normals[first]) > 0.3:
+                        seen.add(neighbor)
+                        pending.append(neighbor)
+        local = centers[sorted(seen)]
+        # Include the actual HOI medoid, with seven samples on its connected patch.
+        chosen = local[np.linspace(0, len(local) - 1, 7).astype(int)]
+        patches.append(np.concatenate((anchor[None], chosen), 0))
+        outward.append(normals[first])
+    patch = np.asarray(patches, np.float32).reshape(*anchors.shape[:-1], 8, 3)
+    outward = np.asarray(outward, np.float32).reshape(anchors.shape)
+    sparse = np.load(root / "points.npy")
+    sparse_normal = np.load(root / "normals.npy")
+    d2 = ((sparse[None, None] - anchors[:, :, None]) ** 2).sum(-1)
+    same_side = (sparse_normal[None, None] * outward[:, :, None]).sum(-1) > 0.3
+    mask = np.exp(-d2 / np.maximum(radii[:, :, None], 0.008) ** 2) * same_side
+    return dict(intent_patch=patch, intent_normal=outward,
+                intent_patch_mask=mask.astype(np.float32))
+
+
 def derive_reference(raw, scene, dt):
     from ..envs.physics import HandObjectEnv
 
@@ -78,7 +121,10 @@ def derive_reference(raw, scene, dt):
         persistent = np.stack(
             [np.convolve(contact[:, i], np.ones(5) / 5, mode="same") for i in range(5)], -1
         ).astype(np.float32)
-        touch = np.flatnonzero(persistent.max(-1) > 0.35)
+        paired_touch = (persistent[:, 0] > 0.20) & (persistent[:, 1:5].max(-1) > 0.20)
+        touch = np.flatnonzero(paired_touch)
+        if not len(touch):
+            touch = np.flatnonzero(persistent.max(-1) > 0.35)
         grasp_frame = int(touch[0]) if len(touch) else min(25, len(s) - 1)
         grasp_frame = max(1, grasp_frame)
         resting = s[0].clone()
@@ -201,6 +247,36 @@ def derive_reference(raw, scene, dt):
         pts = np.load(root / "points.npy")
         normals = np.load(root / "normals.npy")
         nearest = ((anchors[:, :, None, :] - pts[None, None, :, :]) ** 2).sum(-1).argmin(-1)
+        # Human contacts specify surface regions and timing, never robot forces.
+        # A per-finger local medoid avoids averaging anchors across opposite sides.
+        intent_anchor = anchors.copy()
+        intent_radius = np.full(contact.shape, 0.012, np.float32)
+        stability = np.ones_like(contact, np.float32)
+        for finger in range(5):
+            for frame in range(len(anchors)):
+                lo, hi = max(0, frame - 2), min(len(anchors), frame + 3)
+                active = persistent[lo:hi, finger] > 0.15
+                candidates = anchors[lo:hi, finger][active]
+                if len(candidates) < 2:
+                    continue
+                # Reject temporal jumps into another contact patch before smoothing.
+                candidates = candidates[np.linalg.norm(candidates - anchors[frame, finger], axis=-1) < 0.025]
+                if len(candidates) < 2:
+                    continue
+                medoid = candidates[np.argmin(np.linalg.norm(candidates[:, None] - candidates[None], axis=-1).sum(-1))]
+                intent_anchor[frame, finger] = medoid
+                spread = np.linalg.norm(candidates - medoid, axis=-1)
+                intent_radius[frame, finger] = np.clip(0.008 + np.quantile(spread, 0.75), 0.008, 0.025)
+                stability[frame, finger] = np.exp(-np.square(spread.max() / 0.03))
+        intent_nearest = ((intent_anchor[:, :, None, :] - pts[None, None, :, :]) ** 2).sum(-1).argmin(-1)
+        intent_confidence = (persistent * stability).astype(np.float32)
+        intent_opposition = np.minimum(intent_confidence[:, 0], intent_confidence[:, 1:5].max(-1))
+        lifted = s[:, st.OP][:, 2].numpy() - float(s[0, st.OP][2]) > 0.025
+        touching = intent_confidence.max(-1) > 0.25
+        paired = intent_opposition > 0.25
+        intent_phase = np.stack((~touching & ~lifted, touching & ~paired & ~lifted,
+                                 paired & ~lifted, lifted), -1).astype(np.float32)
+        patches = surface_patches(root, intent_anchor, intent_radius)
         approach_direction = approach[1:, st.WP] - approach[:-1, st.WP]
         approach_direction = torch.cat((approach_direction, approach_direction[-1:])).numpy()
         pp, pq = fk.palm_pose(approach[:, st.WP], approach[:, st.WQ], approach[:, st.Q])
@@ -217,12 +293,19 @@ def derive_reference(raw, scene, dt):
                 np.float32
             ),
             raw_reference_confidence=confidence.astype(np.float32),
-            derived_revision=2,
+            derived_revision=3,
             approach_direction=approach_direction,
             palm_relative=palm_relative.numpy(),
             palm_quaternion=pq.numpy(),
             hint_normals=normals[nearest],
             hint_confidence=hint_confidence.astype(np.float32),
+            intent_anchor=intent_anchor.astype(np.float32),
+            intent_normal=normals[intent_nearest].astype(np.float32),
+            intent_radius=intent_radius,
+            intent_confidence=intent_confidence,
+            intent_phase=intent_phase,
+            intent_opposition=intent_opposition.astype(np.float32),
+            robot_reachability=confidence.astype(np.float32),
             swept_clearance=np.asarray(swept, np.float32),
             approach_correction=(approach[:, st.WP] - s[raw_frames, st.WP]).numpy(),
             valid_approach_end=len(approach) - 1,
@@ -233,6 +316,7 @@ def derive_reference(raw, scene, dt):
             palm_region_center=calibration["center"],
             palm_region_half_extent=calibration["half_extent"],
         )
+        values.update(patches)
         return values
     finally:
         env.close()
@@ -247,7 +331,7 @@ def upgrade_cache(cfg, split=None):
     for p in sorted(root.glob(f"{split or '*'}/*.npz")):
         with np.load(p) as data:
             if "version" not in data or (
-                int(data["version"]) == CACHE_VERSION and int(data.get("derived_revision", 0)) == 2
+                int(data["version"]) == CACHE_VERSION and int(data.get("derived_revision", 0)) == 3
             ):
                 continue
             raw = {k: data[k] for k in data.files}

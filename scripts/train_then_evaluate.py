@@ -93,7 +93,7 @@ def main():
     )
     python = os.getenv("HANDMIMIC_PYTHON", "/data1/jiaozx/DexEffect/.venv/bin/python")
 
-    def stage(name, cli_args):
+    def stage(name, cli_args, optional=False):
         command = [python, "-u", "-m", "handmimic.cli", *cli_args]
         update(phase=name, current_command=command, stage_started_at_utc=now())
         print(f"[{now()}] {name}", flush=True)
@@ -106,7 +106,12 @@ def main():
         state["stages"].append(dict(stage=name, returncode=exitcode, finished_at_utc=now()))
         update(child_pid=None)
         if exitcode:
+            if optional:
+                state.setdefault("warnings", []).append(f"{name} failed; see {name}.log")
+                update()
+                return False
             raise RuntimeError(f"{name} failed ({exitcode}); see {name}.log")
+        return True
 
     update()
     try:
@@ -114,7 +119,10 @@ def main():
         checkpoint = run / "final.pt"
         if not checkpoint.exists():
             raise RuntimeError("Training did not produce final.pt")
-        for split in ("train", "test"):
+        training_result = json.loads((run / "training_result.json").read_text())
+        if not args.minutes and not training_result.get("completed"):
+            raise RuntimeError("Iteration budget incomplete; final checkpoint is not the requested result")
+        for split in ("train", "val", "test"):
             dest = run / f"eval_{split}"
             limit = ["--limit", "100"] if split == "train" else []
             stage(
@@ -131,18 +139,6 @@ def main():
                 ],
             )
             stage(
-                f"visualize_{split}",
-                [
-                    "visualize",
-                    "--checkpoint",
-                    str(checkpoint),
-                    "--evaluation",
-                    str(dest),
-                    "--output",
-                    str(run / f"{split}_triptych.mp4"),
-                ],
-            )
-            stage(
                 f"physics_{split}",
                 [
                     "diagnose",
@@ -156,23 +152,36 @@ def main():
                     str(run / f"physics_{split}.json"),
                 ],
             )
+            stage(
+                f"visualize_{split}",
+                [
+                    "visualize",
+                    "--checkpoint",
+                    str(checkpoint),
+                    "--evaluation",
+                    str(dest),
+                    "--output",
+                    str(run / f"{split}_triptych.mp4"),
+                ],
+                optional=True,
+            )
         lines = [
             "# Formal training evaluation",
             "",
             f"Training budget: {args.minutes:g} minutes. GPU 1. Environments: {cfg.num_envs}.",
             "",
-            "| Split | Evaluated / available | Grasp held 2 s | Full transport + hold | Legacy pose threshold | Early failure |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| Split | Evaluated / available | First contact | Opposed load | Table unload | Bearing 0.12 s | Grasp 2 s | Full transport |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
-        for split in ("train", "test"):
+        for split in ("train", "val", "test"):
             result = json.loads((run / f"eval_{split}" / "report.json").read_text())
             lines.append(
-                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result['grasp_2s_success_rate']:.2%} | {result['transport_success_rate']:.2%} | {result['legacy_pose_threshold_success_rate']:.2%} | {result['failure_rate']:.2%} |"
+                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result['first_contact_rate']:.2%} | {result['opposed_load_rate']:.2%} | {result['table_unload_rate']:.2%} | {result['bearing_012s_rate']:.2%} | {result['grasp_2s_success_rate']:.2%} | {result['transport_success_rate']:.2%} |"
             )
         lines += [
             "",
             "Train evaluation limit is 100 unique clips; all available clips are used when fewer exist.",
-            "Videos: train_triptych.mp4 and test_triptych.mp4. Fixed first clips, no selection by outcome.",
+            "Videos, when available: train_triptych.mp4 and test_triptych.mp4. Fixed first clips, no selection by outcome.",
             "Success requires simultaneous loaded opposition, hand support, table unloading, clearance, low slip and actual continuous hold time. Carry-snapshot diagnostics do not count toward tabletop task success.",
             "Physics: physics_train.json and physics_test.json compare contact-conditioned model errors against frozen-object, constant-velocity and initial-WM baselines on identical fresh simulator transitions.",
         ]

@@ -9,15 +9,17 @@ from handmimic.robot import InspireKinematics, TIP_LINKS, JOINT_NAMES
 from handmimic.rotations import exp
 from handmimic.interaction import (
     TASK_DIM,
+    MODE,
+    TAU,
     InteractionGeometry,
     initial_task,
     stage_weights,
     update_task,
 )
 from handmimic.replay import BatchedReplay, FIELDS
-from handmimic.starts import SnapshotBank
+from handmimic.starts import SnapshotBank, bearing_certificate
 from handmimic.diagnostics import gradient_check
-from handmimic.rewards import Rewards
+from handmimic.rewards import Rewards, physical_grasp_terms
 from handmimic.schema import check_checkpoint
 
 
@@ -137,18 +139,92 @@ def test_task_stage_continuity_and_geometry_gradient(scene):
     geo = InteractionGeometry()
     m = initial_task(s, torch.tensor([4.0]))
     m[:, :2] = torch.tensor([0.49, 0.01])
+    m[:, MODE] = 1
     assert torch.allclose(stage_weights(m).sum(-1), torch.ones(1))
     a = torch.zeros(1, 12, requires_grad=True)
     nxt, info = wm.step(s, a, env.context, geom, True)
     nm = update_task(nxt, m, info, geom, 4.0, 100.0, geo=geo)
     assert nm.requires_grad and torch.isfinite(nm).all()
-    ref = dict(states=s.clone(), approach_confidence=torch.ones(1))
+    torch.testing.assert_close(nm[:, TAU], m[:, TAU])
+    surface = geom.reshape(1, 64, 6)
+    target = (geo.candidates(s)[:, :5] - s[:, None, st.OP]).detach()
+    target = target + torch.tensor([0.025, 0.0, 0.0])
+    ref = dict(states=s.clone(), approach_confidence=torch.ones(1),
+               intent_anchor=target, intent_normal=surface[:, :5, 3:],
+               intent_radius=torch.full((1, 5), 0.008),
+               intent_confidence=torch.ones(1, 5))
     _, terms = Rewards()(
-        nxt, a, ref, nm, geom, info, s[:, st.PA], anchor=(s[:, st.OP], s[:, st.OQ])
+        nxt, a, ref, nm, geom, info, s[:, st.PA], anchor=(s[:, st.OP], s[:, st.OQ]),
+        before=s,
     )
     g = torch.autograd.grad(terms["loss_G"].sum(), a)[0]
     assert g.isfinite().all() and g.abs().sum() > 0
     env.close()
+
+
+def test_physical_reward_requires_thumb_and_finger_not_palm():
+    info = dict(weight=torch.ones(1), normal_load=torch.zeros(1, 7),
+                impulse=torch.zeros(1, 7, 3), slip=torch.zeros(1, 7),
+                clearance=torch.tensor([0.03]), opposed=torch.ones(1), dt=0.02)
+    info["normal_load"][0, 6] = 1
+    assert physical_grasp_terms(info)["opposed"].item() == 0
+    info["normal_load"][0, 0] = 0.8
+    info["normal_load"][0, 5] = 0.8
+    info["normal_load"][0, 6] = 0
+    info["impulse"][0, 0, 2] = 0.01
+    info["impulse"][0, 5, 2] = 0.01
+    assert physical_grasp_terms(info)["opposed"].item() == 0
+    assert not bearing_certificate(info).item()
+    info["normal_load"][0, 1] = 0.8
+    assert physical_grasp_terms(info)["opposed"].item() > 0
+    assert bearing_certificate(info).item()
+
+
+def test_stationary_intent_has_no_progress_and_penetration_cost():
+    s = st.initial_state(1)
+    geom = cube_geometry()
+    surface = geom.reshape(1, 64, 6)
+    ref = dict(states=s.clone(), approach_confidence=torch.ones(1),
+               intent_anchor=surface[:, :5, :3], intent_normal=surface[:, :5, 3:],
+               intent_radius=torch.full((1, 5), 0.012),
+               intent_confidence=torch.ones(1, 5))
+    task = initial_task(s, torch.tensor([1.0]))
+    task[:, MODE] = 1
+    info = dict(weight=torch.ones(1), normal_load=torch.zeros(1, 7),
+                impulse=torch.zeros(1, 7, 3), slip=torch.zeros(1, 7),
+                clearance=torch.zeros(1), penetration=torch.zeros(1),
+                opposed=torch.zeros(1), dt=0.02)
+    reward = Rewards()
+    clean, terms = reward(s, torch.zeros(1, 12), ref, task, geom, info, before=s)
+    assert terms["region_progress"].item() == 0
+    assert terms["contact_gain"].item() == 0
+    assert terms["stable_gain"].item() == 0
+    info["penetration"] = torch.tensor([0.01])
+    penetrating, _ = reward(s, torch.zeros(1, 12), ref, task, geom, info, before=s)
+    assert penetrating.item() < clean.item()
+    invalid = s.clone()
+    invalid[:, 0] = float("nan")
+    invalid_reward, _ = reward(invalid, torch.zeros(1, 12), ref, task, geom, info, before=s)
+    assert invalid_reward.item() == -5
+
+
+def test_task_clock_waits_for_six_bearing_steps_and_stops_on_drop():
+    s = st.initial_state(1)
+    geometry = cube_geometry()
+    memory = initial_task(s, torch.tensor([3.0]))
+    memory[:, MODE] = 1
+    info = dict(weight=torch.ones(1), normal_load=torch.zeros(1, 7),
+                impulse=torch.zeros(1, 7, 3), slip=torch.zeros(1, 7),
+                clearance=torch.tensor([0.03]), opposed=torch.ones(1), dt=0.02)
+    info["normal_load"][0, :2] = 0.8
+    info["impulse"][0, :2, 2] = 0.01
+    for step in range(6):
+        memory = update_task(s, memory, info, geometry, 3.0, 100.0)
+        assert memory[0, MODE] == (2 if step == 5 else 1)
+        assert memory[0, TAU] == (4 if step == 5 else 3)
+    info["normal_load"].zero_()
+    memory = update_task(s, memory, info, geometry, 3.0, 100.0)
+    assert memory[0, MODE] == 1 and memory[0, TAU] == 4
 
 
 def test_bptt_autodiff_matches_central_difference_across_stages(scene):

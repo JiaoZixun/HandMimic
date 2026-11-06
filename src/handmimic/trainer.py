@@ -21,6 +21,7 @@ from .interaction import (
     N,
     B,
     ELAPSED,
+    MODE,
     initial_task,
     update_task,
     policy_features,
@@ -47,12 +48,15 @@ def policy_action(actor, s, history, goal, geometry, ref, scale=1.0, task=None):
     """Independent finger targets; trusted wrist feedforward fades BEFORE contact."""
     learned = actor(history, goal, geometry)
     near = task[..., N] if task is not None else 1 - ref["stage"][..., 0]
-    trust = ref["approach_confidence"] * (1 - near).square()
+    trust = ref["approach_confidence"] * (1 - near).square() * ref["stage"][..., 0]
     wrist = torch.tanh(
         torch.atanh(learned[..., :6].clamp(-0.99999, 0.99999))
         + trust[..., None] * torch.tanh(reference_action(s, ref))
     )
-    return torch.cat((wrist, learned[..., 6:]), -1)
+    approach = ref["stage"][..., 0:1]
+    grasp_fingers = torch.tanh(torch.atanh(learned[..., 6:].clamp(-0.99999, 0.99999)) - 0.25)
+    fingers = approach * (-0.95 + 0.04 * learned[..., 6:]) + (1 - approach) * grasp_fingers
+    return torch.cat((wrist, fingers), -1)
 
 
 class Runner:
@@ -76,12 +80,24 @@ class Runner:
         self.returns = torch.zeros(n, device=cfg.device)
         self.elapsed = torch.zeros(n, device=cfg.device)
         self.certified_steps = torch.zeros_like(self.ids)
+        self.probe_type = torch.zeros_like(self.ids)
+        self.probe_age = torch.zeros_like(self.ids)
+        self.probing = torch.zeros(n, device=cfg.device, dtype=torch.bool)
+        self.last_info = dict(
+            normal_load=torch.zeros(n, 7, device=cfg.device),
+            impulse=torch.zeros(n, 7, 3, device=cfg.device),
+            slip=torch.zeros(n, 7, device=cfg.device),
+            clearance=torch.zeros(n, device=cfg.device),
+            weight=self.context[:, 0] * 9.81,
+            dt=cfg.dt,
+        )
         self.reset_banks = {}
         self.near_bank_indices = {}
         self.snapshots = SnapshotBank(cfg.snapshot_capacity)
         self.geo = InteractionGeometry()
         self.replay_ids = None
         self.validation_snapshots = {}
+        self.curriculum = 0.0
         self.reset(torch.arange(n, device=cfg.device))
 
     def reset_bank(self, clip):
@@ -120,13 +136,15 @@ class Runner:
                     raise ValueError("requested static start absent from bank")
                 choice = match[0].expand(int(mask.sum()))
             else:
-                # Full table initial states >=35%; near-object G >=45%; others A.
+                near_ratio = 0.40 - 0.25 * self.curriculum
+                table_ratio = 0.30 + 0.40 * self.curriculum
                 draw = torch.rand(int(mask.sum()), device=ids.device)
                 choice = torch.randint(len(bf), (len(draw),), device=ids.device)
                 near = self.near_bank_indices[clip]
                 near_choice = near[torch.randint(len(near), (len(draw),), device=ids.device)]
-                choice = torch.where(draw < 0.45, near_choice, choice)
-                choice = torch.where(draw > 0.65, torch.zeros_like(choice), choice)
+                choice = torch.where(draw < near_ratio, near_choice, choice)
+                choice = torch.where((draw >= near_ratio) & (draw < near_ratio + table_ratio),
+                                     torch.zeros_like(choice), choice)
             frames[mask], states[mask] = bf[choice], bs[choice]
         self.env.reset(states, ids)
         self.ids[ids], self.frames[ids] = clips, frames
@@ -135,6 +153,7 @@ class Runner:
         memory[:, ELAPSED] = frames.float()
         near, *_ = self.geo.enclosure(current, geometry=self.geometry[ids])
         memory[:, N] = near
+        memory[:, MODE] = (near > 0.6).float()
         self.task[ids] = memory
         self.history[ids] = policy_features(current, memory)[:, None].expand(
             -1, self.cfg.history, -1
@@ -142,10 +161,18 @@ class Runner:
         self.returns[ids] = 0
         self.elapsed[ids] = 0
         self.certified_steps[ids] = 0
+        self.probe_age[ids] = 0
+        self.probe_type[ids] = torch.randint(16, (len(ids),), device=ids.device)
+        self.probing[ids] = False
+        self.last_info["normal_load"][ids] = 0
+        self.last_info["normal_load"][ids, 6] = self.last_info["weight"][ids]
+        self.last_info["impulse"][ids] = 0
+        self.last_info["slip"][ids] = 0
+        self.last_info["clearance"][ids] = 0
         if start_frame is None and self.cfg.dynamic_starts:
             draw = torch.rand(len(ids), device=ids.device)
             draw = torch.where(frames == 0, torch.ones_like(draw), draw)
-            for stage, mask in ((1, draw < 0.1), (2, (draw >= 0.1) & (draw < 0.25))):
+            for stage, mask in ((1, draw < 0.1), (2, (draw >= 0.1) & (draw < 0.15))):
                 if stage == 2 and not self.cfg.carry_starts:
                     continue
                 selected = ids[mask]
@@ -155,6 +182,7 @@ class Runner:
                 self.env.restore(saved, selected)
                 self.ids[selected], self.frames[selected] = saved["clip"], saved["frame"]
                 self.task[selected], self.history[selected] = saved["task"], saved["history"]
+                self.probe_type[selected] = 0
 
     def advance(self, nxt, info):
         self.task = update_task(
@@ -166,6 +194,9 @@ class Runner:
             self.lib.lengths[self.ids] - 1,
             self.cfg.dt,
             self.geo,
+            self.cfg.certify_steps,
+            self.cfg.lift_clearance,
+            self.cfg.max_slip,
         )
         self.frames += 1
         self.elapsed += 1
@@ -180,8 +211,37 @@ class Runner:
         ) / self.cfg.dt
         return self.task[:, ELAPSED] >= limit
 
+    def probe_action(self, action):
+        """Execute short structured finger/lift probes in real physics only."""
+        kind = self.probe_type
+        active = (kind > 0) & (kind < 5) & (self.task[:, MODE] == 1) & (self.probe_age < 16)
+        self.probing = active
+        if not bool(active.any()):
+            return action
+        age = self.probe_age.float()
+        base = (-0.65 + 0.09 * age).clamp(-0.65, 0.72)
+        stagger = torch.stack([base, base - 0.25, base - 0.45,
+                               base - 0.65, base - 0.85, base - 1.05], -1).clamp(-1, 0.75)
+        thumb_first = torch.stack([base * 0 - 0.3, base + 0.25,
+                                   base - 0.4, base - 0.4, base - 0.4, base - 0.4], -1).clamp(-1, 0.75)
+        all_close = base[:, None].expand(-1, 6)
+        fingers = torch.where((kind == 2)[:, None], stagger, all_close)
+        fingers = torch.where((kind == 3)[:, None], thumb_first, fingers)
+        fingers = torch.where((kind == 4)[:, None],
+                              torch.maximum(action[:, 6:], base[:, None] * 0.5), fingers)
+        out = torch.cat((action[:, :6], fingers), -1)
+        loaded = (self.last_info["normal_load"][:, 0] > 0.02 * self.last_info["weight"]) & (
+            self.last_info["normal_load"][:, 1:5].amax(-1) > 0.02 * self.last_info["weight"]
+        )
+        wrist = torch.cat((out[:, :2], torch.where((kind == 4) & loaded,
+                                                  out[:, 2].new_full(out[:, 2].shape, 0.6), out[:, 2])[:, None],
+                           out[:, 3:]), -1)
+        self.probe_age += active.long()
+        return torch.where(active[:, None], wrist, action)
+
     @torch.no_grad()
     def collect(self, actor, reward, replay, validation, iteration):
+        self.curriculum = min(1.0, iteration / max(1, self.cfg.iterations - 1))
         logs = []
         for _ in range(self.cfg.collect_steps):
             s = self.env.state()
@@ -192,12 +252,18 @@ class Runner:
             a = torch.tanh(
                 torch.atanh(a.clamp(-0.99999, 0.99999)) + self.cfg.noise * torch.randn_like(a)
             )
+            a = self.probe_action(a)
             nxt, info = self.env.step(a)
             info["dt"] = self.cfg.dt
+            info["probe_type"] = torch.where(self.probing, self.probe_type,
+                                               torch.zeros_like(self.probe_type)).float()
             self.advance(torch.nan_to_num(nxt), info)
             fail = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
             done = fail | self.timeout()
-            value, terms = reward(nxt, a, ref, self.task, self.geometry, info, s[:, st.PA])
+            value, terms = reward(nxt, a, ref, self.task, self.geometry, info, s[:, st.PA],
+                                  before=s, previous_info=self.last_info)
+            for key in ("normal_load", "impulse", "slip", "clearance"):
+                self.last_info[key] = info[key].clone()
             self.returns += torch.nan_to_num(value)
             replay.add_batch(
                 self.replay_ids,
@@ -225,8 +291,10 @@ class Runner:
                     .nonzero()
                     .flatten()[:4]
                 )
-                self.snapshots.add(self.env, g, self.ids, self.frames, self.task, self.history, 1)
-                self.snapshots.add(self.env, c, self.ids, self.frames, self.task, self.history, 2)
+                self.snapshots.add(self.env, g, self.ids, self.frames, self.task, self.history, 1,
+                                   self.probe_type)
+                self.snapshots.add(self.env, c, self.ids, self.frames, self.task, self.history, 2,
+                                   self.probe_type)
             heldout = (self.ids % 5 == 0) & ~done
             for name, mask in dict(
                 approach=info["contacts"][:, :6].amax(-1) < 0.1,
@@ -251,6 +319,8 @@ class Runner:
                 self.reset(ended)
         out = {k: float(torch.stack([x[k] for x in logs]).mean()) for k in logs[0]}
         out["snapshot_count"] = len(self.snapshots)
+        out["curriculum_tabletop_ratio"] = 0.30 + 0.40 * self.curriculum
+        out["curriculum_near_ratio"] = 0.40 - 0.25 * self.curriculum
         if self.snapshots.data is not None:
             out["carry_snapshot_count"] = int(
                 (self.snapshots.data["stage"][: len(self.snapshots)] == 2).sum()
@@ -394,6 +464,8 @@ class Trainer:
                 if r["all"]["normalized_error"] < self.cfg.max_model_error:
                     accepted = max(accepted, h)
             if accepted:
+                if min(float(self.trust[1]), float(self.action_trust[1])) < 0.25:
+                    accepted = min(4, accepted)
                 self.imagination_horizon = max(1, accepted)
         out.update(wm_ready=float(accepted > 0), imagination_horizon=self.imagination_horizon)
         return out
@@ -438,6 +510,7 @@ class Trainer:
             survival = torch.ones_like(objective)
             components = [s.new_zeros(()) for _ in range(4)]
             actions = []
+            previous_info = dict(b["previous_info"], dt=self.cfg.dt)
             with frozen(self.wm, self.critic):
                 for h in range(self.imagination_horizon):
                     goals = future_goals(self.lib, s, ids, m, self.cfg.future_frames)
@@ -456,8 +529,10 @@ class Trainer:
                         self.reward.geometry,
                     )
                     r, terms = self.reward(
-                        nxt, a, ref, nm, g, info, s[:, st.PA], anchor=anchor, trust=self.trust
+                        nxt, a, ref, nm, g, info, s[:, st.PA], anchor=anchor, trust=self.trust,
+                        before=s, previous_info=previous_info,
                     )
+                    previous_info = info
                     p = self.wm.failure_logits(nxt, g).sigmoid()
                     # Episode clock, never demonstration-end masking. Phase crossings
                     # retain state, memory and controller gradients in one graph.
@@ -487,6 +562,9 @@ class Trainer:
                     raise FloatingPointError("nonfinite BPTT loss")
                 if self.actor_updates_done % self.cfg.gradient_every == 0:
                     for name, term in zip(("A", "G", "C", "weights"), components):
+                        if not term.requires_grad:
+                            logs[f"gradient_{name}"] = 0.0
+                            continue
                         grad = torch.autograd.grad(
                             term, actions, retain_graph=True, allow_unused=True
                         )
@@ -621,13 +699,17 @@ class Trainer:
                 ):
                     self.save(iteration)
                     last_checkpoint = time.monotonic()
+                if iteration + 1 in (250, 500, 1000, 2500, 5000):
+                    self.save(iteration, self.run / f"iteration_{iteration + 1:05d}.pt")
             final = self.save(completed, self.run / "final.pt")
             self.save(completed)
             (self.run / "training_result.json").write_text(
                 json.dumps(
                     dict(
-                        completed=True,
+                        completed=completed + 1 >= self.cfg.iterations,
                         iteration=completed,
+                        completed_iterations=completed + 1,
+                        requested_iterations=self.cfg.iterations,
                         elapsed_seconds=time.monotonic() - started,
                         checkpoint=str(final),
                         effective_actor_updates=self.actor_updates_done,
