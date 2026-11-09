@@ -62,8 +62,8 @@ def test_reverse_transport_scoring_stops_before_intentional_release():
     assert result["carried_and_followed"]
     assert result["transport_final_object_error_m"] == 0
     np.testing.assert_allclose(result["transport_object_net_motion_m"], [-0.029, 0, 0], atol=1e-7)
-    assert result["drop_event"]["source_frame"] == 9
-    assert not result["drop_event"]["in_stage3"]
+    assert result["drop_event"] is None
+    assert result["post_stage3_release_event"]["source_frame"] == 9
 
 
 def test_final_hold_measures_fall_latency_in_positive_physics_time():

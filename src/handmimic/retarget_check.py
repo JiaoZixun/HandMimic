@@ -118,7 +118,9 @@ def summarize(clip, protocol, frames, arrays, reset_clearance, expected_frames=N
 
     loss_event = event(~supportive)
     slip_event = event(downward_error > 0.02)
-    drop_event = event((downward_error > 0.02) & ~supportive)
+    drop_condition = (downward_error > 0.02) & ~supportive
+    drop_event = event(drop_condition & stage3)
+    release_event = event(drop_condition & ~stage3)
     table_event = event(arrays["table_support_ratio"] > 0.15)
     if not arrays["valid"].all():
         reason = "invalid_simulation"
@@ -177,10 +179,12 @@ def summarize(clip, protocol, frames, arrays, reset_clearance, expected_frames=N
         support_loss_event=loss_event,
         downward_slip_event=slip_event,
         drop_event=drop_event,
+        post_stage3_release_event=release_event if protocol == "reverse_full" else None,
         table_contact_event=table_event,
         time_to_drop_s=drop_event["elapsed_s"] if drop_event else None,
         drop_time_right_censored=drop_event is None,
         observation_duration_s=(len(frames) - 1) * dt,
+        transport_observation_duration_s=count * dt,
         phases_observed=per_phase,
     )
     if count:
@@ -275,12 +279,17 @@ def replay_group(clips, args):
 
 def aggregate(results):
     expected = sum(r["expected_transport_steps"] for r in results)
+    drop_times = [r["time_to_drop_s"] for r in results if r["time_to_drop_s"] is not None]
     return dict(sequences=len(results), successes=sum(r["carried_and_followed"] for r in results),
                 duration_eligible_sequences=sum(r["transport_duration_eligible"] for r in results),
                 continuous_carry_sequences=sum(r["continuous_carry_at_least_02s"] for r in results),
                 valid_transport_steps=sum(r["valid_transport_steps"] for r in results),
                 expected_transport_steps=expected,
                 penetrating_initializations=sum(r["reset_penetrates_over_1mm"] for r in results),
+                drop_latency=dict(detected=len(drop_times), right_censored=len(results) - len(drop_times),
+                                  min_s=min(drop_times) if drop_times else None,
+                                  median_s=float(np.median(drop_times)) if drop_times else None,
+                                  max_s=max(drop_times) if drop_times else None),
                 failure_reasons=dict(Counter(r["failure_reason"] for r in results)),
                 frame_weighted_follow_fraction=sum(r["transport_follow_fraction"] *
                     r["expected_transport_steps"] for r in results) / max(1, expected),
@@ -347,7 +356,7 @@ def main():
             phases="first 0.1s of human contact confidence >0.4; then first 0.1s of measured object origin lift >25mm",
             success="at least 0.2s available; >=90% post-step transport frames valid, >5mm table clearance, table impulse <15% weight impulse, loaded hand contact, <5cm object position and hand-relative errors; final frame passes; no failure run >=0.1s",
             strict_bearing="existing bearing_certificate, reported separately; not required for follows metric",
-            drop="downward displacement >2cm from reference hand-object relation AND failure of support condition (valid, clearance>5mm, table impulse<15% weight impulse, hand normal load>2% weight, upward hand impulse>45% weight impulse); both persist >=0.1s; onset and confirmation times are separate",
+            drop="within stage 3: downward displacement >2cm from reference hand-object relation AND failure of support condition (valid, clearance>5mm, table impulse<15% weight impulse, hand normal load>2% weight, upward hand impulse>45% weight impulse); both persist >=0.1s; onset and confirmation times are separate; reverse releases after stage 3 are separate",
             limitation="transport_only starts from a kinematic retarget pose, which may penetrate; it does not certify a dynamically attainable grasp"),
         provenance=dict(git_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
             cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
