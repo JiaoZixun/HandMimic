@@ -55,7 +55,20 @@ def longest_run(mask):
     return best
 
 
-def summarize(clip, protocol, frames, arrays, reset_clearance):
+def playback_frames(clip, protocol, hold_seconds=2.0):
+    count = len(clip["states"])
+    if protocol == "full":
+        return np.arange(count)
+    if protocol == "transport_only":
+        return np.arange(clip["phases"]["transport"]["start_frame"], count)
+    if protocol == "reverse_full":
+        return np.arange(count - 1, -1, -1)
+    if protocol == "final_hold":
+        return np.full(int(np.ceil(hold_seconds / clip["dt"])) + 1, count - 1)
+    raise ValueError(f"unknown playback protocol: {protocol}")
+
+
+def summarize(clip, protocol, frames, arrays, reset_clearance, expected_frames=None):
     dt = clip["dt"]
     transport = clip["phases"]["transport"]["start_frame"]
     ref = clip["states"][frames]
@@ -67,6 +80,10 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
     local_actual = apply(conj(actual[:, st.WQ]), actual[:, st.OP] - actual[:, st.WP])
     local_ref = apply(conj(reference[:, st.WQ]), reference[:, st.OP] - reference[:, st.WP])
     relative_error = (local_actual - local_ref).norm(dim=-1).numpy()
+    # Correct for actual wrist tracking: detect downward slip relative to the
+    # demonstration's hand/object relation, rather than intentional wrist lowering.
+    expected_carried_position = actual[:, st.WP] + apply(actual[:, st.WQ], local_ref)
+    downward_error = (expected_carried_position[:, 2] - actual[:, st.OP][:, 2]).numpy()
     # The reset frame has no measured force interval; score post-step frames only.
     stage3 = (frames >= transport) & (np.arange(len(frames)) > 0)
     weight = arrays["weight"]
@@ -74,7 +91,9 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
     airborne = (arrays["clearance"] > 0.005) & (arrays["table_support_ratio"] < 0.15)
     carried = arrays["valid"] & airborne & hand_loaded
     follows = carried & (position_error < 0.05) & (relative_error < 0.05)
-    total = len(clip["states"]) - max(transport, int(frames[0]) + 1)
+    if expected_frames is None:
+        expected_frames = playback_frames(clip, protocol)
+    total = int(((expected_frames >= transport) & (np.arange(len(expected_frames)) > 0)).sum())
     count = int(stage3.sum())
     eligible = total * dt >= 0.2
     good = follows[stage3]
@@ -85,6 +104,21 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
     loss = first_sustained(~carried[stage3], max(1, int(np.ceil(0.1 / dt))))
     ground = first_sustained(~airborne[stage3], max(1, int(np.ceil(0.1 / dt))))
     stage_frames = frames[stage3]
+    stage_steps = np.flatnonzero(stage3)
+    sustained_frames = max(1, int(np.ceil(0.1 / dt)))
+    supportive = carried & (arrays["hand_support_ratio"] > 0.45)
+
+    def event(mask):
+        start = first_sustained(mask[1:], sustained_frames)
+        if start is None:
+            return None
+        step = start + 1
+        return dict(elapsed_s=step * dt, confirmation_elapsed_s=(step + sustained_frames - 1) * dt,
+                    source_frame=int(frames[step]), in_stage3=bool(frames[step] >= transport))
+
+    loss_event = event(~supportive)
+    drop_event = event(downward_error > 0.02)
+    table_event = event(arrays["table_support_ratio"] > 0.15)
     if not arrays["valid"].all():
         reason = "invalid_simulation"
     elif not eligible:
@@ -135,46 +169,58 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
         transport_mean_table_force_over_weight=mean(arrays["table_support_ratio"]),
         transport_max_penetration_m=float(arrays["penetration"][stage3].max()) if count else None,
         first_sustained_support_loss_frame=int(stage_frames[loss]) if loss is not None else None,
+        first_sustained_support_loss_elapsed_s=float(stage_steps[loss] * dt) if loss is not None else None,
         first_sustained_ground_return_frame=int(stage_frames[ground]) if ground is not None else None,
+        longest_certified_bearing_s=longest_run(arrays["bearing"][stage3]) * dt,
+        initial_support_established_within_01s=bool(supportive[1:1 + sustained_frames].any()),
+        support_loss_event=loss_event,
+        drop_event=drop_event,
+        table_contact_event=table_event,
+        time_to_drop_s=drop_event["elapsed_s"] if drop_event else None,
+        drop_time_right_censored=drop_event is None,
+        observation_duration_s=(len(frames) - 1) * dt,
         phases_observed=per_phase,
     )
     if count:
         start = max(0, np.flatnonzero(stage3)[0] - 1)
-        delta = (actual[-1, st.OP] - actual[start, st.OP]).numpy()
-        wrist_delta = (actual[-1, st.WP] - actual[start, st.WP]).numpy()
-        expected = ref[-1, st.OP] - ref[start, st.OP]
+        end = int(np.flatnonzero(stage3)[-1])
+        delta = (actual[end, st.OP] - actual[start, st.OP]).numpy()
+        wrist_delta = (actual[end, st.WP] - actual[start, st.WP]).numpy()
+        expected = ref[end, st.OP] - ref[start, st.OP]
         result.update(
             transport_object_net_motion_m=delta.tolist(),
             transport_wrist_net_motion_m=wrist_delta.tolist(),
             transport_hand_object_motion_cosine=float(np.dot(delta, wrist_delta) /
                 max(1e-8, np.linalg.norm(delta) * np.linalg.norm(wrist_delta))),
             transport_reference_net_motion_m=expected.tolist(),
-            transport_final_object_error_m=float(position_error[-1]),
-            transport_final_clearance_m=float(arrays["clearance"][-1]),
+            transport_final_object_error_m=float(position_error[end]),
+            transport_final_clearance_m=float(arrays["clearance"][end]),
         )
     arrays.update(reference=ref, source_frames=frames, object_position_error=position_error,
                   wrist_position_error=wrist_error, hand_object_relative_error=relative_error,
-                  carried=carried, follows=follows, transport_mask=stage3)
+                  carried=carried, follows=follows, transport_mask=stage3,
+                  downward_hand_relative_error=downward_error, supportive=supportive)
     return result
 
 
 @torch.no_grad()
 def replay_group(clips, args):
-    jobs = [(c, mode, 0 if mode == "full" else c["phases"]["transport"]["start_frame"])
-            for c in clips for mode in ("full", "transport_only")]
+    modes = ("reverse_full", "final_hold") if args.direction == "reverse" else ("full", "transport_only")
+    jobs = [(c, mode, playback_frames(c, mode, args.hold_seconds))
+            for c in clips for mode in modes]
     scene = args.cache / "objects" / str(clips[0]["object_id"]) / "scene.xml"
     env = HandObjectEnv(scene, len(jobs), args.backend, args.device,
                         dt=clips[0]["dt"], substeps=args.substeps)
     output = []
     try:
-        initial = torch.tensor(np.stack([c["states"][start] for c, _, start in jobs]),
+        initial = torch.tensor(np.stack([c["states"][frames[0]] for c, _, frames in jobs]),
                                device=args.device)
         reset_distances = [env.reset_clearance(s, hand_only=True) for s in initial]
         env.reset(initial)
         n = len(jobs)
-        horizon = max(len(c["states"]) - start for c, _, start in jobs)
+        horizon = max(len(frames) for _, _, frames in jobs)
         references = torch.tensor(np.stack([
-            np.stack([c["states"][min(start + t, len(c["states"]) - 1)] for c, _, start in jobs])
+            np.stack([c["states"][frames[min(t, len(frames) - 1)]] for c, _, frames in jobs])
             for t in range(horizon)]), device=args.device)
         actions = torch.zeros(n, st.ACTION_DIM, device=args.device)
         history = {"states": [env.state().cpu()], "clearance": [env.clearance(initial).cpu()]}
@@ -186,7 +232,7 @@ def replay_group(clips, args):
                                         else torch.float32)]
         history["valid"][0].fill_(True)
         history["weight"][0].copy_((env.context[:, 0] * 9.81).cpu())
-        ended_at = [len(c["states"]) - start for c, _, start in jobs]
+        ended_at = [len(frames) for _, _, frames in jobs]
         active = torch.ones(n, dtype=torch.bool, device=args.device)
         drives = st.DRIVES.to(args.device)
         for t in range(1, horizon):
@@ -212,10 +258,10 @@ def replay_group(clips, args):
             if t % 25 == 0:
                 print(f"Replay {t}/{horizon - 1} control steps ({n} parallel worlds)", flush=True)
         history = {k: torch.stack(v).numpy() for k, v in history.items()}
-        for i, (clip, mode, start) in enumerate(jobs):
+        for i, (clip, mode, schedule) in enumerate(jobs):
             arrays = {k: v[:ended_at[i], i].copy() for k, v in history.items()}
-            frames = np.arange(start, start + ended_at[i])
-            result = summarize(clip, mode, frames, arrays, reset_distances[i])
+            frames = schedule[:ended_at[i]]
+            result = summarize(clip, mode, frames, arrays, reset_distances[i], schedule)
             filename = f"{clip['split']}__{clip['path'].stem}__{mode}.npz"
             np.savez_compressed(args.output / filename, **arrays)
             result["rollout"] = filename
@@ -251,7 +297,11 @@ def main():
     parser.add_argument("--backend", choices=("native", "warp"), default="warp")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--substeps", type=int, default=10)
+    parser.add_argument("--direction", choices=("forward", "reverse"), default="forward")
+    parser.add_argument("--hold-seconds", type=float, default=2.0)
     args = parser.parse_args()
+    if args.hold_seconds <= 0:
+        parser.error("--hold-seconds must be positive")
     args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(2)
     started = time.time()
@@ -275,17 +325,20 @@ def main():
     results = []
     for clips in groups.values():
         results.extend(replay_group(clips, args))
-    summary = {mode: aggregate([r for r in results if r["protocol"] == mode])
-               for mode in ("full", "transport_only")}
+    modes = ("reverse_full", "final_hold") if args.direction == "reverse" else ("full", "transport_only")
+    summary = {mode: aggregate([r for r in results if r["protocol"] == mode]) for mode in modes}
     summary["by_split"] = {split: {mode: aggregate([
         r for r in results if r["split"] == split and r["protocol"] == mode])
-        for mode in ("full", "transport_only")}
+        for mode in modes}
         for split in ("train", "val", "test") if any(r["split"] == split for r in results)}
     tracked = subprocess.check_output(["git", "ls-files", "src/handmimic", "assets/robots"], text=True).splitlines()
     report = dict(
         completed=True, elapsed_seconds=time.time() - started, backend=args.backend,
         device=args.device, substeps=args.substeps, excluded=excluded, summary=summary, clips=results,
         protocol=dict(
+            direction=args.direction,
+            hold_seconds=args.hold_seconds,
+            frame_order="reverse_full: N-1, N-2, ..., 0; final_hold: N-1 repeated; physics advances by positive dt",
             controls="absolute retarget wrist pose + six drive joint targets; existing finite PD/force limits",
             object="free dynamics throughout replay; observed pose written only at reset; no weld or external object wrench",
             initialization="raw retarget poses, zero velocities, no collision repair or settling",
