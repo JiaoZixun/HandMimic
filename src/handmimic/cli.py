@@ -14,6 +14,7 @@ def parser():
     for command in (
         "doctor",
         "prepare",
+        "prepare-affordance",
         "prepare-viz",
         "upgrade-cache",
         "train",
@@ -30,7 +31,7 @@ def parser():
         q.add_argument("--num-envs", type=int)
         if command == "upgrade-cache":
             q.add_argument("--split", choices=["train", "val", "test"])
-        if command in ("prepare", "prepare-viz"):
+        if command in ("prepare", "prepare-viz", "prepare-affordance"):
             q.add_argument("--sequence", action="append", dest="names")
             q.add_argument("--limit", type=int, default=1)
             q.add_argument("--split", choices=["train", "val", "test", "all"], default="train")
@@ -109,6 +110,11 @@ def main():
 
         for split in ("train", "val", "test") if a.split == "all" else (a.split,):
             print(json.dumps(prepare_viz(cfg, split), indent=2))
+    elif a.command == "prepare-affordance":
+        from .data.contact_regions import prepare_affordance
+
+        for split in ("train", "val", "test") if a.split == "all" else (a.split,):
+            print(json.dumps(prepare_affordance(cfg, split, a.limit, a.names), indent=2))
     elif a.command == "upgrade-cache":
         from .data.derived import upgrade_cache
 

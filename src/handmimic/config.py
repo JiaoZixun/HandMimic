@@ -15,6 +15,12 @@ class Paths:
         default_factory=lambda: os.getenv("DEX_RETARGETING_DIR", "/data1/jiaozx/dex-retargeting")
     )
     object_assets: str = "/data1/jiaozx/DexEffect/assets/objects"
+    affordance_cache: str = "artifacts/mano_object_regions_v1"
+    mano_model: str = field(
+        default_factory=lambda: os.getenv(
+            "MANO_RIGHT_MODEL", "/data1/jiaozx/manopth/mano/models/MANO_RIGHT.pkl"
+        )
+    )
     cache: str = "artifacts/dexycb"
     label_cache: str = "artifacts/dexycb"
 
@@ -70,6 +76,10 @@ class Config:
     max_slip: float = 0.05
     hold_seconds: float = 2.0
     grasp_timeout: float = 5.0
+    bearing_loss_timeout: float = 0.30
+    snapshot_start_probability: float = 0.50
+    probe_probability: float = 0.20
+    probe_steps: int = 6
     gradient_every: int = 25
     response_every: int = 25
     validation_every: int = 25
@@ -95,6 +105,7 @@ class Config:
     eval_seed: int = 1729
     sensor_noise: float = 0.0
     trajectory_training: bool = True
+    use_affordance: bool = True
 
     def validate(self):
         if self.task not in ("contact_intent", "object_trajectory"):
@@ -112,6 +123,12 @@ class Config:
                 raise ValueError("invalid object reference timing")
             if self.grasp_buffer_seconds < 0:
                 raise ValueError("invalid object grasp schedule")
+            if self.grasp_timeout <= 0 or self.bearing_loss_timeout <= 0:
+                raise ValueError("object grasp and bearing-loss timeouts must be positive")
+            if not 0 <= self.snapshot_start_probability <= 1 or not 0 <= self.probe_probability <= 1:
+                raise ValueError("snapshot/probe probabilities must be in [0, 1]")
+            if self.probe_steps < 1:
+                raise ValueError("probe_steps must be positive")
             if (
                 min(
                     self.response_steps,
