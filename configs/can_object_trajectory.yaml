@@ -6,7 +6,7 @@ object_id: 1
 device: cuda:1
 backend: warp
 num_envs: 2048
-iterations: 5000
+iterations: 500
 collect_steps: 8
 wm_updates: 2
 actor_updates: 1
@@ -51,4 +51,4 @@ checkpoint_every: 50
 wall_checkpoint_minutes: 10
 eval_trials: 3
 eval_seed: 1729
-run_dir: runs/can_object_trajectory_002_master_chef_can_5k_20261109
+run_dir: runs/can_object_trajectory_002_master_chef_can_500_20261109
