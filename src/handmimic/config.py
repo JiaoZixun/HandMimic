@@ -21,6 +21,7 @@ class Paths:
 @dataclass
 class Config:
     paths: Paths = field(default_factory=Paths)
+    task: str = "contact_intent"
     seed: int = 0
     device: str = "cuda:1"
     backend: str = "warp"
@@ -70,9 +71,51 @@ class Config:
     grasp_timeout: float = 5.0
     gradient_every: int = 25
     response_every: int = 25
+    validation_every: int = 25
+    compile_world_model: bool = False
+    compile_mode: str = "default"
+    profiling_every: int = 10
     model_variant: str = "contact_rigid"
+    reference_time_scale: float = 1.0
+    reference_max_speed: float = 0.5
+    reference_max_angular_speed: float = 3.0
+    task_start_clearance: float = 0.012
+    episode_seconds: float = 12.0
+    clock_evidence: str = "observable"
+    response_batch_size: int = 32
+    response_steps: int = 4
+    response_weight: float = 0.2
+    critic_window: int = 8
+    target_critic_tau: float = 0.01
+    success_reward: float = 15.0
+    failure_cost: float = 8.0
+    eval_trials: int = 3
+    eval_seed: int = 1729
+    sensor_noise: float = 0.0
+    trajectory_training: bool = True
 
     def validate(self):
+        if self.task not in ("contact_intent", "object_trajectory"):
+            raise ValueError("unknown task")
+        if self.clock_evidence not in ("observable", "physics_diagnostic"):
+            raise ValueError("unknown clock evidence source")
+        if self.task == "object_trajectory":
+            if self.object_id != 1 or self.model_variant != "contact_rigid":
+                raise ValueError("object trajectory prototype requires object_id=1/contact_rigid")
+            if self.future_frames != 4:
+                raise ValueError("object trajectory uses current + 0.10/0.20/0.40 s goals")
+            if self.episode_seconds <= self.hold_seconds or self.reference_time_scale < 1:
+                raise ValueError("invalid object reference timing")
+            if (
+                min(
+                    self.response_steps,
+                    self.response_batch_size,
+                    self.critic_window,
+                    self.eval_trials,
+                )
+                < 1
+            ):
+                raise ValueError("invalid response/critic/evaluation sizes")
         for k in (
             "num_envs",
             "substeps",
@@ -98,6 +141,8 @@ class Config:
             or self.certify_steps < 1
             or self.gradient_every < 1
             or self.response_every < 1
+            or self.validation_every < 1
+            or self.profiling_every < 1
         ):
             raise ValueError("invalid snapshot or diagnostic interval")
         if self.model_variant not in ("contact_rigid", "joint_mlp"):

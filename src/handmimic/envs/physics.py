@@ -17,9 +17,19 @@ class HandObjectEnv:
     Wrenches are capped and updated every physics substep; objects are never driven.
     """
 
-    def __init__(self, scene, num_envs=1, backend="native", device="cpu", dt=0.02, substeps=10):
+    def __init__(
+        self,
+        scene,
+        num_envs=1,
+        backend="native",
+        device="cpu",
+        dt=0.02,
+        substeps=10,
+        smooth_actions=False,
+    ):
         self.n, self.device, self.backend = num_envs, torch.device(device), backend
         self.substeps, self.dt = substeps, dt
+        self.smooth_actions = smooth_actions
         self.model = mujoco.MjModel.from_xml_path(str(Path(scene).resolve()))
         self.model.opt.timestep = dt / substeps
         self.root = self.model.body("base").id
@@ -138,7 +148,7 @@ class HandObjectEnv:
 
     def step(self, actions):
         before = self.state()
-        p, q, j = st.action_targets(before, actions)
+        p, q, j = st.action_targets(before, actions, smooth=self.smooth_actions)
         self._set_fingers(j)
         self.contacts.clear()
         bad_warning = mujoco.mjtWarning.mjWARN_BADQACC

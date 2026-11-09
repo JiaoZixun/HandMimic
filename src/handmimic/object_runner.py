@@ -1,0 +1,285 @@
+"""Robot-geometry starts, real rollouts and complete dynamic state restoration."""
+
+from pathlib import Path
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+from .envs.physics import HandObjectEnv
+from .models import state as st
+from .object_task import (
+    TASK_DIM,
+    FEATURE_DIM,
+    ELAPSED,
+    initial_task,
+    update_task,
+    features,
+    physical_bearing,
+    HardTaskMonitor,
+)
+from .rotations import apply, mul
+from .interaction import InteractionGeometry
+from .starts import SnapshotBank, bearing_certificate
+from .rewards import failure
+
+
+def empty_info(state, context, dt):
+    n = len(state)
+    info = {
+        k: state.new_zeros(n, *shape)
+        for k, shape in {
+            "normal_load": (7,),
+            "impulse": (7, 3),
+            "slip": (7,),
+            "clearance": (),
+            "opposed": (),
+            "penetration": (),
+            "contacts": (7,),
+            "hand_table": (),
+        }.items()
+    }
+    info["weight"] = context[:, 0] * 9.81
+    info["normal_load"][:, 6] = info["weight"]
+    info["impulse"][:, 6, 2] = info["weight"] * dt
+    info["dt"] = dt
+    return info
+
+
+def reset_banks(cfg, library):
+    """Construct/settle static candidates with CPU MuJoCo, never using human hand poses."""
+    env = HandObjectEnv(
+        Path(cfg.paths.cache) / "objects/1/scene.xml",
+        dt=cfg.dt,
+        substeps=cfg.substeps,
+        smooth_actions=True,
+    )
+    geo = InteractionGeometry()
+    bank, valid = [], []
+    try:
+        for clip in library.clips:
+            initial = st.initial_state(1)
+            initial[:, st.OQ] = clip["rest_quaternion"].cpu()
+            initial[:, st.OP] = 0
+            initial[:, st.OP.start + 2] -= env.clearance(initial)[0]
+            initial[:, st.WP] = torch.tensor([-0.25, -0.2, 0.42])
+            initial[:, st.TP] = initial[:, st.WP]
+            action = torch.zeros(1, 12)
+            action[:, 6:] = -1
+            env.reset(initial)
+            for _ in range(25):
+                settled, info = env.step(action)
+            if not info["valid"].all() or env.clearance(settled)[0] < -0.002:
+                raise ValueError("object failed tabletop settling")
+            home = st.initial_state(1)
+            home[:, st.OP], home[:, st.OQ] = settled[:, st.OP], settled[:, st.OQ]
+            home[:, st.WP] = initial[:, st.WP]
+            home[:, st.TP] = home[:, st.WP]
+            if env.reset_clearance(home[0], hand_only=True) < 0.0005:
+                raise ValueError("home is not collision-free")
+            near = []
+            for yaw in np.linspace(-np.pi, np.pi, 12, endpoint=False):
+                q = Rotation.from_euler("xyz", [np.pi / 2, 0, yaw]).as_quat()[[3, 0, 1, 2]]
+                for offset in (0.025, 0.05, 0.075):
+                    state = home.clone()
+                    state[:, st.WQ] = torch.tensor(q, dtype=torch.float32)
+                    state[:, st.WP] = 0
+                    pp, pq = geo.fk.palm_pose(state[:, st.WP], state[:, st.WQ], state[:, st.Q])
+                    center = pp + apply(pq, torch.tensor(geo.calibration["center"])[None])
+                    radial = torch.tensor([[np.cos(yaw), np.sin(yaw), 0]], dtype=torch.float32)
+                    state[:, st.WP] += state[:, st.OP] - center + offset * radial
+                    state[:, st.TP], state[:, st.TQ] = state[:, st.WP], state[:, st.WQ]
+                    if env.reset_clearance(state[0], hand_only=True) >= 0.0005:
+                        near.append(state[0])
+            if not near:
+                raise ValueError("no collision-free geometry-derived near-object starts")
+            bank.append(torch.cat((home, torch.stack(near))))
+        width = max(len(x) for x in bank)
+        for x in bank:
+            valid.append(len(x))
+        padded = torch.stack([torch.cat((x, x[-1:].expand(width - len(x), -1))) for x in bank])
+        return padded.to(library.device), torch.tensor(valid, device=library.device)
+    finally:
+        env.close()
+
+
+class ObjectRunner:
+    def __init__(self, cfg, library, n):
+        self.cfg, self.lib, self.n = cfg, library, n
+        self.env = HandObjectEnv(
+            Path(cfg.paths.cache) / "objects/1/scene.xml",
+            n,
+            cfg.backend,
+            cfg.device,
+            cfg.dt,
+            cfg.substeps,
+            smooth_actions=True,
+        )
+        self.geometry = library.geometry.expand(n, -1)
+        self.context = self.env.context
+        self.ids = torch.zeros(n, device=cfg.device, dtype=torch.long)
+        self.task = torch.zeros(n, TASK_DIM, device=cfg.device)
+        self.history = torch.zeros(n, cfg.history, FEATURE_DIM, device=cfg.device)
+        self.snapshots = SnapshotBank(cfg.snapshot_capacity)
+        self.bank, self.bank_lengths = reset_banks(cfg, library)
+        self.last_info = empty_info(st.initial_state(n, cfg.device), self.context, cfg.dt)
+        self.certified = torch.zeros(n, device=cfg.device, dtype=torch.long)
+        self.episodes = torch.zeros_like(self.certified)
+        self.world_ids = torch.arange(n, device=cfg.device)
+        self.monitor = None
+        self.reset(self.world_ids)
+        self.monitor = HardTaskMonitor(
+            n, cfg.device, cfg, library, self.ids.clone(), self.env.state()
+        )
+        self.episode_time = torch.zeros(n, device=cfg.device)
+
+    @torch.no_grad()
+    def reset(self, ids, iteration=0, clip_ids=None, home_only=False, seed=None):
+        if not len(ids):
+            return
+        clips = self.lib.sample(len(ids)) if clip_ids is None else clip_ids
+        table_ratio = 0.4 + 0.2 * min(1.0, iteration / max(1, self.cfg.iterations - 1))
+        choice = (
+            1 + (torch.rand(len(ids), device=ids.device) * (self.bank_lengths[clips] - 1)).long()
+        )
+        choice = torch.where(torch.rand(len(ids), device=ids.device) < table_ratio, 0, choice)
+        if home_only:
+            choice.zero_()
+        states = self.bank[clips, choice].clone()
+        if seed is not None and seed > 0:
+            gen = torch.Generator(device=states.device)
+            gen.manual_seed(seed)
+            shift = (torch.rand(len(ids), 3, device=states.device, generator=gen) - 0.5) * 0.02
+            shift[:, 2] = 0
+            from .rotations import exp
+
+            yaw = (torch.rand(len(ids), device=states.device, generator=gen) - 0.5) * 0.20
+            rot = exp(torch.stack((yaw * 0, yaw * 0, yaw), -1))
+            states[:, st.OP] = apply(rot, states[:, st.OP]) + shift
+            states[:, st.OQ] = mul(rot, states[:, st.OQ])
+            states[:, st.WP] = apply(rot, states[:, st.WP]) + shift
+            states[:, st.WQ] = mul(rot, states[:, st.WQ])
+        self.env.reset(states, ids)
+        self.ids[ids] = clips
+        current = self.env.state()[ids]
+        self.task[ids] = initial_task(current)
+        self.history[ids] = features(current, self.task[ids])[:, None].expand(
+            -1, self.cfg.history, -1
+        )
+        self.certified[ids] = 0
+        fresh = empty_info(current, self.context[ids], self.cfg.dt)
+        for k, v in fresh.items():
+            if torch.is_tensor(v):
+                self.last_info[k][ids] = v
+        # Restore only actual simulator contact states from the same source clip.
+        if not home_only and self.cfg.dynamic_starts:
+            mask = (torch.rand(len(ids), device=ids.device) < 0.2) & (choice > 0)
+            selected = ids[mask]
+            saved = self.snapshots.sample(len(selected)) if len(selected) else None
+            if saved is not None:
+                self.env.restore(saved, selected)
+                self.ids[selected] = saved["clip"]
+                self.task[selected] = saved["task"]
+                self.history[selected] = saved["history"]
+                # Forces are transient; evaluate the restored state on its next real step.
+        if self.monitor is not None:
+            self.monitor.reset(ids, self.ids[ids], self.env.state()[ids])
+            self.episode_time[ids] = 0
+
+    def timeout(self):
+        return self.task[:, ELAPSED] >= self.cfg.episode_seconds
+
+    def advance(self, before, nxt, info, estimator):
+        evidence = (
+            physical_bearing(info)
+            if self.cfg.clock_evidence == "physics_diagnostic"
+            else estimator(before, nxt)
+        )
+        self.episode_time += self.cfg.dt
+        self.task = update_task(nxt, self.task, evidence, self.lib, self.ids, self.cfg.dt)
+        self.history = torch.cat((self.history[:, 1:], features(nxt, self.task)[:, None]), 1)
+        return evidence
+
+    @torch.no_grad()
+    def collect(self, actor, estimator, reward, replay, iteration):
+        out = []
+        for _ in range(self.cfg.collect_steps):
+            s = self.env.state()
+            m = self.task.clone()
+            clip = self.ids.clone()
+            goals = self.lib.goals(s, clip, m)
+            action = actor(self.history, goals, self.geometry)
+            noise = self.cfg.noise * torch.randn_like(action)
+            action = torch.tanh(torch.atanh(action.clamp(-0.9999, 0.9999)) + noise)
+            # Short real-physics probes are data collection, never supervised policy targets.
+            near = (
+                (self.task[:, ELAPSED] < 0.40)
+                & ((s[:, st.WP] - s[:, st.OP]).norm(dim=-1) < 0.16)
+                & (torch.rand(self.n, device=s.device) < 0.12)
+            )
+            probe = action.clone()
+            progress = ((self.task[:, ELAPSED] - 0.12) / 0.28).clamp(0, 1)
+            close = progress.square() * (3 - 2 * progress)
+            probe[:, 6:] = -1 + 2 * close[:, None]
+            action = torch.where(near[:, None], probe, action)
+            nxt, info = self.env.step(action)
+            info["dt"] = self.cfg.dt
+            info["probe_type"] = near.to(s.dtype)
+            evidence = self.advance(s, nxt, info, estimator)
+            failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
+            hard = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
+            self.certified = torch.where(hard, self.certified + 1, 0)
+            # Hard training success is checked independently, never from estimator's soft hold.
+            monitored = self.monitor.update(nxt, info, self.episode_time)
+            success = monitored["success"]
+            done = failed | self.timeout() | success
+            val, alive, terms = reward.transition(
+                s,
+                nxt,
+                m,
+                self.task,
+                clip,
+                self.geometry,
+                self.last_info,
+                info,
+                action,
+                success,
+                done,
+            )
+            replay.add_batch(
+                self.world_ids,
+                s,
+                nxt,
+                action,
+                failed,
+                done,
+                info["valid"],
+                info,
+                clip,
+                self.episodes,
+                m,
+                self.task,
+                val,
+            )
+            replay.advance()
+            contact = (info["normal_load"][:, :6].amax(-1) > 0.02 * info["weight"]) & ~done
+            for stage, mask in (
+                (1, contact),
+                (2, (self.certified >= self.cfg.certify_steps) & ~done),
+            ):
+                selected = mask.nonzero().flatten()[:4]
+                self.snapshots.add(
+                    self.env, selected, self.ids, self.episodes, self.task, self.history, stage
+                )
+            for key in self.last_info:
+                if key in info and torch.is_tensor(self.last_info[key]):
+                    self.last_info[key] = info[key].clone()
+            terms.update(
+                contact_fraction=contact.float(),
+                bearing_fraction=hard.float(),
+                opposed_contact_fraction=info["opposed"],
+                clock_estimate=evidence,
+                snapshot_count=s.new_full((self.n,), len(self.snapshots)),
+            )
+            out.append({k: torch.nan_to_num(v).mean() for k, v in terms.items()})
+            self.reset(done.nonzero().flatten(), iteration)
+            self.episodes += 1
+        return {k: float(torch.stack([x[k] for x in out]).mean()) for k in out[0]}

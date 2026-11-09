@@ -14,6 +14,8 @@ def parser():
     for command in (
         "doctor",
         "prepare",
+        "prepare-viz",
+        "check-grasp",
         "upgrade-cache",
         "train",
         "evaluate",
@@ -29,7 +31,7 @@ def parser():
         q.add_argument("--num-envs", type=int)
         if command == "upgrade-cache":
             q.add_argument("--split", choices=["train", "val", "test"])
-        if command == "prepare":
+        if command in ("prepare", "prepare-viz"):
             q.add_argument("--sequence", action="append", dest="names")
             q.add_argument("--limit", type=int, default=1)
             q.add_argument("--split", choices=["train", "val", "test", "all"], default="train")
@@ -94,15 +96,33 @@ def main():
     if a.command == "doctor":
         doctor(cfg)
     elif a.command == "prepare":
-        from .data.prepare import prepare
+        if cfg.task == "object_trajectory":
+            from .data.object_reference import prepare_object_reference
 
-        prepare(cfg, a.names, a.limit, cfg.object_id, a.split)
+            for split in ("train", "val", "test") if a.split == "all" else (a.split,):
+                print(json.dumps(prepare_object_reference(cfg, split, a.limit, a.names), indent=2))
+        else:
+            from .data.prepare import prepare
+
+            prepare(cfg, a.names, a.limit, cfg.object_id, a.split)
+    elif a.command == "prepare-viz":
+        from .data.object_viz import prepare_viz
+
+        for split in ("train", "val", "test") if a.split == "all" else (a.split,):
+            print(json.dumps(prepare_viz(cfg, split), indent=2))
+    elif a.command == "check-grasp":
+        from .object_feasibility import check_grasp
+
+        print(json.dumps(check_grasp(cfg), indent=2))
     elif a.command == "upgrade-cache":
         from .data.derived import upgrade_cache
 
         print(json.dumps(upgrade_cache(cfg, a.split), indent=2))
     elif a.command == "train":
-        from .trainer import Trainer
+        if cfg.task == "object_trajectory":
+            from .object_trainer import ObjectTrajectoryTrainer as Trainer
+        else:
+            from .trainer import Trainer
 
         trainer = Trainer(cfg)
         if a.resume:
@@ -123,7 +143,10 @@ def main():
                     setattr(cfg, k, getattr(a, k))
             isolate_device(cfg)
         if a.command == "evaluate":
-            from .evaluate import evaluate
+            if cfg.task == "object_trajectory":
+                from .object_evaluate import evaluate
+            else:
+                from .evaluate import evaluate
 
             report = evaluate(
                 cfg, checkpoint=a.checkpoint, split=a.split, limit=a.limit, output=a.output
@@ -132,7 +155,10 @@ def main():
             out.mkdir(parents=True, exist_ok=True)
             (out / "report.json").write_text(json.dumps(report, indent=2))
         elif a.command == "diagnose":
-            from .diagnostics import evaluate_dynamics
+            if cfg.task == "object_trajectory":
+                from .object_evaluate import evaluate_dynamics
+            else:
+                from .diagnostics import evaluate_dynamics
 
             report = evaluate_dynamics(
                 cfg, a.checkpoint, a.split, initial_checkpoint=a.initial_checkpoint
@@ -140,7 +166,10 @@ def main():
             Path(a.output).parent.mkdir(parents=True, exist_ok=True)
             Path(a.output).write_text(json.dumps(report, indent=2))
         else:
-            from .visualize import render_triptych
+            if cfg.task == "object_trajectory":
+                from .data.object_viz import render_triptych
+            else:
+                from .visualize import render_triptych
 
             report = render_triptych(cfg, a.evaluation, a.output)
         print(json.dumps(report, indent=2))

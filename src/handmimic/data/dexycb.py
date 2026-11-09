@@ -143,3 +143,43 @@ def load(root, name):
         table_stats=table_stats,
         world_T_camera=world,
     )
+
+
+def load_object_trajectory(root, name):
+    """Load only calibrated object poses; this path has no MANO/retargeting dependency."""
+    root = Path(root)
+    seq = root / name
+    meta = yaml.safe_load((seq / "meta.yml").read_text())
+    oid = int(meta["ycb_ids"][meta["ycb_grasp_ind"]])
+    ext = yaml.full_load(
+        (root / "calibration" / f"extrinsics_{meta['extrinsics']}" / "extrinsics.yml").read_text()
+    )
+    world, table_stats = _table_frame(root, seq, meta, ext)
+    with np.load(seq / "pose.npz") as source:
+        pose = np.asarray(source["pose_y"][:, meta["ycb_grasp_ind"]], dtype=np.float64)
+    valid = np.isfinite(pose).all(-1) & (np.linalg.norm(pose[:, :4], axis=-1) > 0.9)
+    valid &= np.linalg.norm(pose[:, 4:], axis=-1) > 0.01
+    edges = np.diff(np.r_[False, valid, False].astype(np.int8))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    if not len(starts):
+        raise ValueError("no valid object-pose interval")
+    index = int(np.argmax(ends - starts))
+    lo, hi = int(starts[index]), int(ends[index])
+    if hi - lo < 30:
+        raise ValueError("valid object interval shorter than one second")
+    pose = pose[lo:hi]
+    transforms = np.tile(np.eye(4), (len(pose), 1, 1))
+    transforms[:, :3, :3] = world[:3, :3] @ Rotation.from_quat(pose[:, :4]).as_matrix()
+    transforms[:, :3, 3] = pose[:, 4:] @ world[:3, :3].T + world[:3, 3]
+    center = np.r_[transforms[0, :2, 3], 0.0]
+    transforms[:, :3, 3] -= center
+    return dict(
+        object_id=oid,
+        source_start=lo,
+        source_frame=np.arange(lo, hi, dtype=np.int32),
+        source_time=np.arange(lo, hi, dtype=np.float64) / 30.0,
+        raw_T_obj=transforms,
+        world_T_camera=world,
+        table_stats=table_stats,
+        source=name,
+    )

@@ -31,9 +31,13 @@ def initial_state(n, device="cpu"):
     return s
 
 
-def action_targets(s, action):
+def action_targets(s, action, smooth=False):
     """12 bounded controls -> finite wrist increments, absolute six finger targets."""
     a = action
+    if smooth:
+        # Convex smoothing bounds wrist velocity and command acceleration.
+        wrist = 0.8 * s[..., PA][..., :6] + 0.2 * action[..., :6]
+        a = torch.cat((wrist, action[..., 6:]), -1)
     p = s[..., TP] + a[..., :3] * 0.01
     # Bound target drift from actual wrist to prevent integrator windup.
     p = s[..., WP] + 0.05 * torch.tanh((p - s[..., WP]) / 0.05)
@@ -49,8 +53,8 @@ def update_memory(s, a):
     return torch.cat((s[..., :50], p, q, j, a), -1)
 
 
-def targets_tensor(s, action):
-    return torch.cat(action_targets(s, action), -1)
+def targets_tensor(s, action, smooth=False):
+    return torch.cat(action_targets(s, action, smooth=smooth), -1)
 
 
 def with_targets(s, action, targets=None):

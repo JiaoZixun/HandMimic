@@ -20,6 +20,59 @@ class InteractionGeometry:
     def __init__(self):
         self.fk = InspireKinematics()
         self.calibration = self.fk.enclosure_calibration()
+        self.sdf_grid = self.sdf_bounds = self.sdf_spacing = self.sdf_normals = None
+
+    def configure_sdf(self, path, device="cpu"):
+        """Load a once-prepared collision-proxy signed-distance grid and gradient."""
+        import numpy as np
+
+        with np.load(path) as data:
+            if not bool(data["sdf_sign_valid"]):
+                raise ValueError(f"invalid signed-distance cache: {path}")
+            sdf = data["sdf"].astype(np.float32)
+            bounds = data["bounds"].astype(np.float32)
+        spacing = (bounds[1] - bounds[0]) / (np.asarray(sdf.shape) - 1)
+        gradients = np.stack(np.gradient(sdf, *spacing, edge_order=1), -1)
+        self.sdf_grid = torch.as_tensor(sdf, device=device)
+        self.sdf_bounds = torch.as_tensor(bounds, device=device)
+        self.sdf_spacing = torch.as_tensor(spacing, device=device)
+        self.sdf_normals = torch.nn.functional.normalize(
+            torch.as_tensor(gradients, device=device), dim=-1, eps=1e-6
+        )
+
+    def _sdf(self, local):
+        if self.sdf_grid is None:
+            raise RuntimeError("object SDF has not been configured")
+        grid = self.sdf_grid.to(local)
+        lo, hi = self.sdf_bounds.to(local)
+        spacing = self.sdf_spacing.to(local)
+        shape = torch.as_tensor(grid.shape, device=local.device, dtype=local.dtype)
+        coord = (local - lo) / spacing
+        clamped = torch.minimum(coord.clamp_min(0), shape - 1 - 1e-5)
+        base = clamped.floor().long()
+        frac = clamped - base.to(local.dtype)
+        value = torch.zeros(local.shape[:-1], device=local.device, dtype=local.dtype)
+        normal = torch.zeros_like(local)
+        normals = self.sdf_normals.to(local)
+        for dx in (0, 1):
+            for dy in (0, 1):
+                for dz in (0, 1):
+                    corner = (base + base.new_tensor([dx, dy, dz])).unbind(-1)
+                    weight = (
+                        (frac[..., 0] if dx else 1 - frac[..., 0])
+                        * (frac[..., 1] if dy else 1 - frac[..., 1])
+                        * (frac[..., 2] if dz else 1 - frac[..., 2])
+                    )
+                    value = value + weight * grid[corner]
+                    normal = normal + weight[..., None] * normals[corner]
+        outside = torch.relu(lo - local) + torch.relu(local - hi)
+        value = value + outside.norm(dim=-1)
+        normal = torch.where(
+            (outside.norm(dim=-1) > 0)[..., None],
+            torch.nn.functional.normalize(outside, dim=-1, eps=1e-6),
+            normal,
+        )
+        return value, torch.nn.functional.normalize(normal, dim=-1, eps=1e-6)
 
     def enclosure(self, s, object_position=None, object_quaternion=None, geometry=None):
         """Object section in palm space; anchored OP prevents imaginary object chasing."""
@@ -64,6 +117,28 @@ class InteractionGeometry:
 
     def local(self, s, geometry):
         points = self.candidates(s)
+        if self.sdf_grid is not None:
+            local = apply(
+                conj(s[..., st.OQ])[..., None, :].expand(*points.shape[:-1], 4),
+                points - s[..., None, st.OP],
+            )
+            signed, normal = self._sdf(local)
+            distance = signed.abs()
+            gap = signed - 0.006
+            gate = compact_gate(distance - 0.006) * compact_gate(gap)
+            worldnormal = apply(s[..., st.OQ][..., None, :].expand(*normal.shape[:-1], 4), normal)
+            contactpoint = s[..., None, st.OP] + apply(
+                s[..., st.OQ][..., None, :].expand(*local.shape[:-1], 4),
+                local - normal * signed[..., None],
+            )
+            return dict(
+                points=points,
+                position=contactpoint,
+                normal=-worldnormal,
+                gap=gap,
+                gate=gate,
+                distance=distance,
+            )
         surface = geometry.reshape(*geometry.shape[:-1], 64, 6)
         local = apply(
             conj(s[..., st.OQ])[..., None, :].expand(*points.shape[:-1], 4),
@@ -116,13 +191,32 @@ def stage_weights(m):
 def policy_features(s, m):
     # Clock/elapsed have bounded scale; anchor is relative rather than world position.
     return torch.cat(
-        (st.features(s), m[..., :2], m[..., 2:5] / 100, m[..., ANCHOR] - s[..., st.OP],
-         m[..., MODE:MODE + 1] / 2, m[..., KAPPA:KAPPA + 1], m[..., STREAK:STREAK + 1] / 6), -1
+        (
+            st.features(s),
+            m[..., :2],
+            m[..., 2:5] / 100,
+            m[..., ANCHOR] - s[..., st.OP],
+            m[..., MODE : MODE + 1] / 2,
+            m[..., KAPPA : KAPPA + 1],
+            m[..., STREAK : STREAK + 1] / 6,
+        ),
+        -1,
     )
 
 
-def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=None,
-                certify_steps=6, lift_clearance=0.012, max_slip=0.05):
+def update_task(
+    s,
+    m,
+    signals,
+    geometry,
+    grasp_frame,
+    end_frame,
+    dt=0.02,
+    geo=None,
+    certify_steps=6,
+    lift_clearance=0.012,
+    max_slip=0.05,
+):
     geo = geo or InteractionGeometry()
     enclosure, *_ = geo.enclosure(s, geometry=geometry)
     from .starts import bearing_certificate
@@ -144,7 +238,6 @@ def update_task(s, m, signals, geometry, grasp_frame, end_frame, dt=0.02, geo=No
     speed = (signals["slip"][..., :6] * loaded).sum(-1) / loaded.sum(-1).clamp_min(0.01)
     slip = torch.exp(-(speed / 0.08).square())
     support = smoothstep(hand_support / 0.7) * smoothstep(unload / 0.8)
-    bearing = signals["opposed"] * support * clearance * slip
     b = (mode == 2).to(s.dtype)
     # The demonstration clock is frozen throughout G and after any lost grasp.
     rate = b

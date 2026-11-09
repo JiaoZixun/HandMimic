@@ -8,6 +8,30 @@ ACTION_VERSION = "wrist-increment-stage-conditioned-six-fingers-v3"
 MODEL_VERSION = "joint-hand-contact-com-impulse-v3"
 TASK_VERSION = "event-gated-contact-intent-clock-v3"
 
+OBJECT_REFERENCE_VERSION = 101
+OBJECT_CHECKPOINT_VERSION = 4
+
+
+def object_metadata():
+    return dict(
+        reference="object_reference_v1",
+        task="continuous-object-trajectory-v1",
+        action="smooth-bounded-inspire-v1",
+        replay=4,
+        model="projected-friction-com-impulse-v4",
+        state=STATE_VERSION,
+    )
+
+
+def check_object_checkpoint(checkpoint):
+    if (
+        checkpoint.get("version") != OBJECT_CHECKPOINT_VERSION
+        or checkpoint.get("schema") != object_metadata()
+    ):
+        raise ValueError(
+            "Object trajectory task requires its own v4 checkpoint; legacy weights are incompatible"
+        )
+
 
 def metadata():
     return dict(

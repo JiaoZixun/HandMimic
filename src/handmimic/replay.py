@@ -26,14 +26,25 @@ FIELDS = dict(
 
 
 class BatchedReplay:
-    def __init__(self, worlds, steps, device):
+    def __init__(
+        self,
+        worlds,
+        steps,
+        device,
+        task_dim=TASK_DIM,
+        feature_fn=policy_features,
+        stage_columns=(0, 1),
+        version=REPLAY_VERSION,
+    ):
         self.device = torch.device(device)
-        self.version = REPLAY_VERSION
+        self.version = version
+        self.feature_fn = feature_fn
+        self.stage_columns = stage_columns
         self.worlds, self.steps, self.clock = worlds, steps, 0
         shape = (steps, worlds)
         self.states = torch.empty(*shape, st.STATE_DIM, device=device)
         self.next_states = torch.empty_like(self.states)
-        self.tasks = torch.empty(*shape, TASK_DIM, device=device)
+        self.tasks = torch.empty(*shape, task_dim, device=device)
         self.next_tasks = torch.empty_like(self.tasks)
         self.actions = torch.empty(*shape, st.ACTION_DIM, device=device)
         self.labels = {k: torch.zeros(*shape, *v, device=device) for k, v in FIELDS.items()}
@@ -121,12 +132,15 @@ class BatchedReplay:
                 raise ValueError(f"no legal {window}-step windows for holdout={validation}")
             t, e = candidates.unbind(-1)
             m = self.tasks[t, e]
-            stage = torch.where(m[:, 1] > 0.35, 2, torch.where(m[:, 0] > 0.35, 1, 0))
+            contact_column, bearing_column = self.stage_columns
+            stage = torch.where(
+                m[:, bearing_column] > 0.35, 2, torch.where(m[:, contact_column] > 0.35, 1, 0)
+            )
             boundary = torch.zeros_like(stage, dtype=torch.bool)
             if window > 1:
                 end = self.next_tasks[(t + window - 1) % self.steps, e]
-                boundary = ((m[:, 0] - 0.5) * (end[:, 0] - 0.5) < 0) | (
-                    (m[:, 1] - 0.35) * (end[:, 1] - 0.35) < 0
+                boundary = ((m[:, contact_column] - 0.5) * (end[:, contact_column] - 0.5) < 0) | (
+                    (m[:, bearing_column] - 0.35) * (end[:, bearing_column] - 0.35) < 0
                 )
             load = self.labels["normal_load"][t, e]
             weight = self.labels["weight"][t, e].clamp_min(0.01)
@@ -139,9 +153,12 @@ class BatchedReplay:
             slipping = self.labels["slip"][t, e, :6].amax(-1) > 0.05
             probing = self.labels["probe_type"][t, e] > 0
             pools = [candidates[stage == k] for k in range(3)] + [
-                candidates[boundary], candidates[any_hand & ~opposed],
-                candidates[opposed], candidates[opposed & unloaded],
-                candidates[opposed & lifted], candidates[any_hand & slipping],
+                candidates[boundary],
+                candidates[any_hand & ~opposed],
+                candidates[opposed],
+                candidates[opposed & unloaded],
+                candidates[opposed & lifted],
+                candidates[any_hand & slipping],
                 candidates[probing],
             ]
             self.cache[key] = (candidates, pools)
@@ -151,9 +168,7 @@ class BatchedReplay:
             quota = max(1, batch // (2 * len(pools)))
             for pool in pools:
                 if len(pool):
-                    selected.append(
-                        pool[torch.randint(len(pool), (quota,), device=self.device)]
-                    )
+                    selected.append(pool[torch.randint(len(pool), (quota,), device=self.device)])
         left = batch - sum(len(x) for x in selected)
         selected.append(candidates[torch.randint(len(candidates), (left,), device=self.device)])
         t, e = torch.cat(selected).unbind(-1)
@@ -171,9 +186,11 @@ class BatchedReplay:
         )
         data.update({k: value[tt, e[None]] for k, value in self.labels.items()})
         previous_t = (t - 1) % self.steps
-        same_previous = (self.valid[previous_t, e] &
-                         (self.episode[previous_t, e] == self.episode[t, e]) &
-                         (self.stamp[previous_t, e] == self.stamp[t, e] - 1))
+        same_previous = (
+            self.valid[previous_t, e]
+            & (self.episode[previous_t, e] == self.episode[t, e])
+            & (self.stamp[previous_t, e] == self.stamp[t, e] - 1)
+        )
         data["previous_info"] = {}
         for name in ("normal_load", "impulse", "slip", "clearance", "weight"):
             value = self.labels[name][previous_t, e].clone()
@@ -182,8 +199,10 @@ class BatchedReplay:
         data["previous_info"]["weight"] = self.context[e, 0] * 9.81
         # At a static reset all weight is initially on the table.
         data["previous_info"]["normal_load"][:, 6] = torch.where(
-            same_previous, data["previous_info"]["normal_load"][:, 6],
-            data["previous_info"]["weight"])
+            same_previous,
+            data["previous_info"]["normal_load"][:, 6],
+            data["previous_info"]["weight"],
+        )
         ht = (t[:, None] + torch.arange(1 - history, 1, device=self.device)[None]) % self.steps
         same = self.valid[ht, e[:, None]] & (
             self.episode[ht, e[:, None]] == self.episode[t, e, None]
@@ -193,7 +212,8 @@ class BatchedReplay:
         )
         first = same.int().argmax(-1)
         ht = torch.where(same, ht, ht[torch.arange(batch, device=self.device), first, None])
-        data["history"] = policy_features(self.states[ht, e[:, None]], self.tasks[ht, e[:, None]])
+        data["history"] = self.feature_fn(self.states[ht, e[:, None]], self.tasks[ht, e[:, None]])
+        data["age"] = (self.clock - self.stamp[t, e]).to(data["states"].dtype)
         if not validation and stratified and batch >= 4:
             self._retain_and_mix(data, (window, history))
         return data
@@ -201,16 +221,25 @@ class BatchedReplay:
     def _retain_and_mix(self, data, key):
         """Keep valid rare windows beyond ring eviction, including provenance/history."""
         time_fields = {"states", "tasks", "actions", "failures", "done"} | set(FIELDS)
-        rare = (data["opposed"].amax(0) > 0.1) | (data["tasks"][..., 1].amax(0) > 0.5)
+        rare = (data["opposed"].amax(0) > 0.1) | (
+            data["tasks"][..., self.stage_columns[1]].amax(0) > 0.5
+        )
         rare |= (data["normal_load"][..., :5].amax((0, 2)) > 0.05 * data["weight"][0]) & (
-            data["slip"][..., :5].amax((0, 2)) > 0.05)
+            data["slip"][..., :5].amax((0, 2)) > 0.05
+        )
         indices = rare.nonzero().flatten()[:16]
 
         def selected(source, rows):
-            return {name: ({k: v[rows].clone() for k, v in value.items()}
-                           if isinstance(value, dict) else
-                           value[:, rows].clone() if name in time_fields else value[rows].clone())
-                    for name, value in source.items()}
+            return {
+                name: (
+                    {k: v[rows].clone() for k, v in value.items()}
+                    if isinstance(value, dict)
+                    else value[:, rows].clone()
+                    if name in time_fields
+                    else value[rows].clone()
+                )
+                for name, value in source.items()
+            }
 
         if len(indices) and self.archive_clock.get(key) != self.clock:
             fresh = selected(data, indices)
@@ -220,8 +249,11 @@ class BatchedReplay:
             else:
                 count = len(archive["clip"])
                 # The first 64 rare windows remain locked; later windows rotate.
-                rows = (torch.randperm(max(1, count - 64), device=self.device)[:len(indices)] + 64
-                        if count >= 256 else torch.arange(count, count + len(indices), device=self.device))
+                rows = (
+                    torch.randperm(max(1, count - 64), device=self.device)[: len(indices)] + 64
+                    if count >= 256
+                    else torch.arange(count, count + len(indices), device=self.device)
+                )
                 for name, value in archive.items():
                     dim = 1 if name in time_fields else 0
                     if isinstance(value, dict):
@@ -229,13 +261,13 @@ class BatchedReplay:
                             if count < 256:
                                 value[k] = torch.cat((v, fresh[name][k]), 0)
                             else:
-                                v[rows] = fresh[name][k][:len(rows)]
+                                v[rows] = fresh[name][k][: len(rows)]
                     elif count < 256:
                         archive[name] = torch.cat((value, fresh[name]), dim)
                     elif dim == 1:
-                        value[:, rows] = fresh[name][:, :len(rows)]
+                        value[:, rows] = fresh[name][:, : len(rows)]
                     else:
-                        value[rows] = fresh[name][:len(rows)]
+                        value[rows] = fresh[name][: len(rows)]
             self.archive_clock[key] = self.clock
         archive = self.rare_archive.get(key)
         if archive is None:
