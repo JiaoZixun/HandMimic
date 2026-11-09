@@ -1,9 +1,7 @@
 """Robot-geometry starts, real rollouts and complete dynamic state restoration."""
 
 from pathlib import Path
-import numpy as np
 import torch
-from scipy.spatial.transform import Rotation
 from .envs.physics import HandObjectEnv
 from .models import state as st
 from .object_task import (
@@ -17,7 +15,6 @@ from .object_task import (
     HardTaskMonitor,
 )
 from .rotations import apply, mul
-from .interaction import InteractionGeometry
 from .starts import SnapshotBank, bearing_certificate
 from .rewards import failure
 
@@ -45,15 +42,14 @@ def empty_info(state, context, dt):
 
 
 def reset_banks(cfg, library):
-    """Construct/settle static candidates with CPU MuJoCo, never using human hand poses."""
+    """Build stable desktop starts; robot wrist states never come from retargeted data."""
     env = HandObjectEnv(
         Path(cfg.paths.cache) / "objects/1/scene.xml",
         dt=cfg.dt,
         substeps=cfg.substeps,
         smooth_actions=True,
     )
-    geo = InteractionGeometry()
-    bank, valid = [], []
+    bank = []
     try:
         for clip in library.clips:
             initial = st.initial_state(1)
@@ -69,34 +65,16 @@ def reset_banks(cfg, library):
                 settled, info = env.step(action)
             if not info["valid"].all() or env.clearance(settled)[0] < -0.002:
                 raise ValueError("object failed tabletop settling")
-            home = st.initial_state(1)
-            home[:, st.OP], home[:, st.OQ] = settled[:, st.OP], settled[:, st.OQ]
-            home[:, st.WP] = initial[:, st.WP]
-            home[:, st.TP] = home[:, st.WP]
-            if env.reset_clearance(home[0], hand_only=True) < 0.0005:
-                raise ValueError("home is not collision-free")
-            near = []
-            for yaw in np.linspace(-np.pi, np.pi, 12, endpoint=False):
-                q = Rotation.from_euler("xyz", [np.pi / 2, 0, yaw]).as_quat()[[3, 0, 1, 2]]
-                for offset in (0.025, 0.05, 0.075):
-                    state = home.clone()
-                    state[:, st.WQ] = torch.tensor(q, dtype=torch.float32)
-                    state[:, st.WP] = 0
-                    pp, pq = geo.fk.palm_pose(state[:, st.WP], state[:, st.WQ], state[:, st.Q])
-                    center = pp + apply(pq, torch.tensor(geo.calibration["center"])[None])
-                    radial = torch.tensor([[np.cos(yaw), np.sin(yaw), 0]], dtype=torch.float32)
-                    state[:, st.WP] += state[:, st.OP] - center + offset * radial
-                    state[:, st.TP], state[:, st.TQ] = state[:, st.WP], state[:, st.WQ]
-                    if env.reset_clearance(state[0], hand_only=True) >= 0.0005:
-                        near.append(state[0])
-            if not near:
-                raise ValueError("no collision-free geometry-derived near-object starts")
-            bank.append(torch.cat((home, torch.stack(near))))
-        width = max(len(x) for x in bank)
-        for x in bank:
-            valid.append(len(x))
-        padded = torch.stack([torch.cat((x, x[-1:].expand(width - len(x), -1))) for x in bank])
-        return padded.to(library.device), torch.tensor(valid, device=library.device)
+            home = settled.clone()
+            if env.reset_clearance(home[0], hand_only=True) < -0.0005:
+                raise ValueError(f"generic desktop hand start is in collision for {clip['source_id']}")
+            bank.append(home[0])
+        padded = torch.stack(bank)[:, None]
+        return (
+            padded.to(library.device),
+            torch.ones(len(bank), device=library.device, dtype=torch.long),
+            torch.zeros(len(bank), 1, device=library.device),
+        )
     finally:
         env.close()
 
@@ -119,7 +97,7 @@ class ObjectRunner:
         self.task = torch.zeros(n, TASK_DIM, device=cfg.device)
         self.history = torch.zeros(n, cfg.history, FEATURE_DIM, device=cfg.device)
         self.snapshots = SnapshotBank(cfg.snapshot_capacity)
-        self.bank, self.bank_lengths = reset_banks(cfg, library)
+        self.bank, self.bank_lengths, self.bank_elapsed = reset_banks(cfg, library)
         self.last_info = empty_info(st.initial_state(n, cfg.device), self.context, cfg.dt)
         self.certified = torch.zeros(n, device=cfg.device, dtype=torch.long)
         self.episodes = torch.zeros_like(self.certified)
@@ -127,7 +105,13 @@ class ObjectRunner:
         self.monitor = None
         self.reset(self.world_ids)
         self.monitor = HardTaskMonitor(
-            n, cfg.device, cfg, library, self.ids.clone(), self.env.state()
+            n,
+            cfg.device,
+            cfg,
+            library,
+            self.ids.clone(),
+            self.env.state(),
+            self.task[:, ELAPSED],
         )
         self.episode_time = torch.zeros(n, device=cfg.device)
 
@@ -136,13 +120,7 @@ class ObjectRunner:
         if not len(ids):
             return
         clips = self.lib.sample(len(ids)) if clip_ids is None else clip_ids
-        table_ratio = 0.4 + 0.2 * min(1.0, iteration / max(1, self.cfg.iterations - 1))
-        choice = (
-            1 + (torch.rand(len(ids), device=ids.device) * (self.bank_lengths[clips] - 1)).long()
-        )
-        choice = torch.where(torch.rand(len(ids), device=ids.device) < table_ratio, 0, choice)
-        if home_only:
-            choice.zero_()
+        choice = torch.zeros(len(ids), device=ids.device, dtype=torch.long)
         states = self.bank[clips, choice].clone()
         if seed is not None and seed > 0:
             gen = torch.Generator(device=states.device)
@@ -161,6 +139,7 @@ class ObjectRunner:
         self.ids[ids] = clips
         current = self.env.state()[ids]
         self.task[ids] = initial_task(current)
+        self.task[ids, ELAPSED] = self.bank_elapsed[clips, choice]
         self.history[ids] = features(current, self.task[ids])[:, None].expand(
             -1, self.cfg.history, -1
         )
@@ -171,7 +150,7 @@ class ObjectRunner:
                 self.last_info[k][ids] = v
         # Restore only actual simulator contact states from the same source clip.
         if not home_only and self.cfg.dynamic_starts:
-            mask = (torch.rand(len(ids), device=ids.device) < 0.2) & (choice > 0)
+            mask = torch.rand(len(ids), device=ids.device) < 0.2
             selected = ids[mask]
             saved = self.snapshots.sample(len(selected)) if len(selected) else None
             if saved is not None:
@@ -181,7 +160,12 @@ class ObjectRunner:
                 self.history[selected] = saved["history"]
                 # Forces are transient; evaluate the restored state on its next real step.
         if self.monitor is not None:
-            self.monitor.reset(ids, self.ids[ids], self.env.state()[ids])
+            self.monitor.reset(
+                ids,
+                self.ids[ids],
+                self.env.state()[ids],
+                self.task[ids, ELAPSED],
+            )
             self.episode_time[ids] = 0
 
     def timeout(self):
@@ -230,7 +214,8 @@ class ObjectRunner:
             # Hard training success is checked independently, never from estimator's soft hold.
             monitored = self.monitor.update(nxt, info, self.episode_time)
             success = monitored["success"]
-            done = failed | self.timeout() | success
+            terminal_failure = failed | self.timeout()
+            done = terminal_failure | success
             val, alive, terms = reward.transition(
                 s,
                 nxt,
@@ -242,7 +227,7 @@ class ObjectRunner:
                 info,
                 action,
                 success,
-                done,
+                terminal_failure,
             )
             replay.add_batch(
                 self.world_ids,

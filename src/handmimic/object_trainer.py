@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+import subprocess
 import time
 import numpy as np
 import torch
@@ -65,7 +66,22 @@ class ObjectTrajectoryTrainer:
         torch.set_num_threads(4)
         torch.set_float32_matmul_precision("high")
         self.device = torch.device(cfg.device)
-        self.lib = ObjectReferenceLibrary(cfg.paths.cache, "train", cfg.device, cfg.dt)
+        self.lib = ObjectReferenceLibrary(
+            cfg.paths.cache,
+            "train",
+            cfg.device,
+            cfg.dt,
+            cfg.grasp_buffer_seconds,
+        )
+        latest_finish = (
+            cfg.grasp_buffer_seconds
+            + (self.lib.lengths - 1) * cfg.dt
+            + cfg.hold_seconds
+        )
+        if latest_finish.max().item() > cfg.episode_seconds:
+            raise ValueError(
+                "grasp buffer, object trajectory, and terminal hold exceed episode_seconds"
+            )
         self.wm = WorldModel(
             cfg.hidden,
             cfg.dt,
@@ -95,13 +111,56 @@ class ObjectTrajectoryTrainer:
             task_dim=TASK_DIM,
             feature_fn=features,
             stage_columns=(BEARING, LATCH),
-            version=4,
+            version=6,
         )
         self.replay.bind(self.runner.world_ids, self.runner.context, self.runner.geometry)
         self.reward = ObjectRewards(cfg, self.lib)
         self.run = Path(cfg.run_dir)
         self.run.mkdir(parents=True, exist_ok=True)
         cfg.save(self.run / "config.yaml")
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2], text=True
+        ).strip()
+        source_files = (
+            "src/handmimic/data/object_reference.py",
+            "src/handmimic/object_task.py",
+            "src/handmimic/object_runner.py",
+            "src/handmimic/object_trainer.py",
+            "src/handmimic/models/object_policy.py",
+        )
+        (self.run / "git_revision.json").write_text(
+            json.dumps(
+                dict(
+                    revision=revision,
+                    source_sha256={
+                        name: hashlib.sha256((Path(__file__).resolve().parents[2] / name).read_bytes()).hexdigest()
+                        for name in source_files
+                    },
+                ),
+                indent=2,
+            )
+        )
+        (self.run / "data_manifest.json").write_text(
+            json.dumps(
+                dict(
+                    object_id=1,
+                    training_clips=[
+                        dict(
+                            source_id=clip["source_id"],
+                            cache_path=path,
+                            sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+                            label_source=clip["label_source"],
+                            label_sha256=clip["label_sha256"],
+                        )
+                        for clip, path in zip(self.lib.clips, self.lib.paths)
+                    ],
+                    validation_cache=str(Path(cfg.paths.cache) / "val"),
+                    test_cache=str(Path(cfg.paths.cache) / "test"),
+                    physical_gpu=1 if self.device.type == "cuda" else None,
+                ),
+                indent=2,
+            )
+        )
         self.writer = SummaryWriter(str(self.run / "tb"))
         self.start = 0
         self.actor_updates = 0
@@ -445,9 +504,7 @@ class ObjectTrajectoryTrainer:
                     iteration=iteration,
                     seconds=time.monotonic() - tick,
                     elapsed_seconds=time.monotonic() - started,
-                    env_steps=(iteration - self.start + 1)
-                    * self.cfg.collect_steps
-                    * self.cfg.num_envs,
+                    env_steps=(iteration + 1) * self.cfg.collect_steps * self.cfg.num_envs,
                     imagination_horizon=self.horizon,
                     effective_actor_updates=self.actor_updates,
                 )
@@ -472,6 +529,12 @@ class ObjectTrajectoryTrainer:
                         completed_iterations=completed + 1,
                         requested_iterations=self.cfg.iterations,
                         elapsed_seconds=time.monotonic() - started,
+                    env_steps_per_second=(
+                        (iteration - self.start + 1)
+                        * self.cfg.collect_steps
+                        * self.cfg.num_envs
+                        / max(time.monotonic() - started, 1e-6)
+                    ),
                         checkpoint=str(final),
                     ),
                     indent=2,

@@ -16,6 +16,7 @@ class Paths:
     )
     object_assets: str = "/data1/jiaozx/DexEffect/assets/objects"
     cache: str = "artifacts/dexycb"
+    label_cache: str = "artifacts/dexycb"
 
 
 @dataclass
@@ -80,6 +81,7 @@ class Config:
     reference_max_speed: float = 0.5
     reference_max_angular_speed: float = 3.0
     task_start_clearance: float = 0.012
+    grasp_buffer_seconds: float = 0.5
     episode_seconds: float = 12.0
     clock_evidence: str = "observable"
     response_batch_size: int = 32
@@ -106,6 +108,8 @@ class Config:
                 raise ValueError("object trajectory uses current + 0.10/0.20/0.40 s goals")
             if self.episode_seconds <= self.hold_seconds or self.reference_time_scale < 1:
                 raise ValueError("invalid object reference timing")
+            if self.grasp_buffer_seconds < 0:
+                raise ValueError("invalid object grasp schedule")
             if (
                 min(
                     self.response_steps,

@@ -136,12 +136,10 @@ class BatchedReplay:
             stage = torch.where(
                 m[:, bearing_column] > 0.35, 2, torch.where(m[:, contact_column] > 0.35, 1, 0)
             )
-            boundary = torch.zeros_like(stage, dtype=torch.bool)
-            if window > 1:
-                end = self.next_tasks[(t + window - 1) % self.steps, e]
-                boundary = ((m[:, contact_column] - 0.5) * (end[:, contact_column] - 0.5) < 0) | (
-                    (m[:, bearing_column] - 0.35) * (end[:, bearing_column] - 0.35) < 0
-                )
+            end = self.next_tasks[(t + window - 1) % self.steps, e]
+            boundary = ((m[:, contact_column] - 0.5) * (end[:, contact_column] - 0.5) < 0) | (
+                (m[:, bearing_column] - 0.35) * (end[:, bearing_column] - 0.35) < 0
+            )
             load = self.labels["normal_load"][t, e]
             weight = self.labels["weight"][t, e].clamp_min(0.01)
             thumb = load[:, 0] > 0.02 * weight

@@ -15,6 +15,7 @@ import trimesh
 
 from .dexycb import YCB, load_object_trajectory, sequences
 from .derived import geometry_assets
+from ..models import state as st
 from ..robot import build_scene_xml
 from ..schema import OBJECT_REFERENCE_VERSION
 
@@ -116,6 +117,68 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
     )
 
 
+def _aligned_labels(raw, reference, points, label_path, dt):
+    """Align object-local contact-intent labels without importing robot wrist poses."""
+    frames = len(reference["reference_time"])
+    if not label_path.exists():
+        return dict(
+            affordance=np.zeros((frames, len(points)), np.float32),
+            affordance_valid=np.zeros(frames, np.bool_),
+            affordance_anchor=np.zeros((frames, 5, 3), np.float32),
+            affordance_confidence=np.zeros((frames, 5), np.float32),
+            label_source="",
+            label_sha256="",
+        )
+
+    with np.load(label_path, allow_pickle=False) as labels:
+        required = (
+            "object_id",
+            "dt",
+            "source_start",
+            "source",
+            "intent_anchor",
+            "intent_confidence",
+        )
+        missing = [name for name in required if name not in labels]
+        if missing:
+            raise ValueError(f"HOI contact-intent cache is missing {missing}: {label_path}")
+        if int(labels["object_id"]) != 1 or abs(float(labels["dt"]) - dt) > 1e-7:
+            raise ValueError(f"HOI contact-intent object/dt mismatch: {label_path}")
+        label_dt = float(labels["dt"])
+        label_start = int(labels["source_start"])
+        source_time = reference["t_task_start"] + reference["reference_time"] / reference["time_scale"]
+        source_frame = np.interp(source_time, raw["source_time"], raw["source_frame"])
+        label_index = (source_frame - label_start) / (30.0 * label_dt)
+        anchor_values = np.asarray(labels["intent_anchor"], np.float32)
+        confidence_values = np.asarray(labels["intent_confidence"], np.float32)
+        if anchor_values.ndim != 3 or anchor_values.shape[1:] != (5, 3):
+            raise ValueError(f"invalid HOI contact anchors: {label_path}")
+        if confidence_values.shape != anchor_values.shape[:2]:
+            raise ValueError(f"invalid HOI contact confidence: {label_path}")
+        if len(anchor_values) < 2:
+            raise ValueError(f"HOI contact-intent cache has fewer than two frames: {label_path}")
+        lo = np.floor(label_index).astype(np.int64).clip(0, len(anchor_values) - 1)
+        hi = np.minimum(lo + 1, len(anchor_values) - 1)
+        alpha = np.clip(label_index - np.floor(label_index), 0, 1).astype(np.float32)
+        anchor = anchor_values[lo] * (1 - alpha[:, None, None]) + anchor_values[hi] * alpha[:, None, None]
+        confidence = confidence_values[lo] * (1 - alpha[:, None]) + confidence_values[hi] * alpha[:, None]
+        confidence = np.clip(confidence, 0, 1)
+        d2 = ((anchor[:, :, None, :] - points[None, None, :, :]) ** 2).sum(-1)
+        local_affordance = confidence[:, :, None] * np.exp(-d2 / (2 * 0.025**2))
+        affordance = 1 - np.prod(1 - np.clip(local_affordance, 0, 1), axis=1)
+
+        affordance_valid = confidence.max(-1) > 0.05
+        affordance[~affordance_valid] = 0
+        return dict(
+            affordance=affordance.astype(np.float32),
+            affordance_valid=affordance_valid,
+            affordance_anchor=anchor.astype(np.float32),
+            affordance_confidence=confidence.astype(np.float32),
+            label_source=str(labels["source"]),
+            label_sha256=hashlib.sha256(label_path.read_bytes()).hexdigest(),
+        )
+
+
 def prepare_object_reference(cfg, split="train", limit=100, names=None):
     """Build train/val/test caches from DexYCB object poses without MANO or retargeting."""
     dataset = Path(cfg.paths.dataset)
@@ -149,15 +212,6 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
         geometry_assets(mesh, objdir, cfg.seed)
     surface = trimesh.load(mesh_path, force="mesh", process=False)
     vertices = np.asarray(surface.vertices, np.float32)
-    # A compact set of lateral approach landmarks, not human hand poses.
-    centers, normals = np.asarray(surface.triangles_center), np.asarray(surface.face_normals)
-    side = np.abs(normals[:, 2]) < 0.45
-    theta = np.arctan2(centers[side, 1], centers[side, 0])
-    candidates = []
-    for target in np.linspace(-np.pi, np.pi, 16, endpoint=False):
-        ix = np.flatnonzero(side)[np.argmin(np.abs(np.angle(np.exp(1j * (theta - target)))))]
-        candidates.append(centers[ix] + 0.08 * normals[ix])
-    np.save(objdir / "reach_candidates.npy", np.asarray(candidates, np.float32))
     reports = []
     for name in selected:
         dest = root / split / (name.replace("/", "__") + ".npz")
@@ -178,6 +232,20 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                 cfg.reference_time_scale,
                 cfg.reference_max_speed,
                 cfg.reference_max_angular_speed,
+            )
+            legacy_path = (
+                Path(cfg.paths.label_cache)
+                / split
+                / (name.replace("/", "__") + ".npz")
+            )
+            data.update(
+                _aligned_labels(
+                    raw,
+                    data,
+                    np.load(objdir / "points.npy"),
+                    legacy_path,
+                    cfg.dt,
+                )
             )
             identity = hashlib.sha256((name + str(raw["source_start"])).encode()).hexdigest()
             data.update(
@@ -229,8 +297,16 @@ class ObjectReferenceLibrary:
     paths: list[str]
     device: torch.device
 
-    def __init__(self, cache, split="train", device="cpu", dt=0.02):
+    def __init__(
+        self,
+        cache,
+        split="train",
+        device="cpu",
+        dt=0.02,
+        grasp_buffer_seconds=0.5,
+    ):
         self.device = torch.device(device)
+        self.grasp_buffer_seconds = float(grasp_buffer_seconds)
         self.clips, self.paths = [], []
         for path in sorted((Path(cache) / split).glob("*.npz")):
             with np.load(path, allow_pickle=False) as source:
@@ -264,11 +340,30 @@ class ObjectReferenceLibrary:
                         ),
                         "source_id": str(source["source_id"]),
                         "object_id": 1,
+                        "affordance": torch.as_tensor(
+                            source["affordance"] if "affordance" in source else np.zeros((len(p), 64), np.float32),
+                            device=device,
+                        ),
+                        "affordance_valid": torch.as_tensor(
+                            source["affordance_valid"] if "affordance_valid" in source else np.zeros(len(p), np.bool_),
+                            device=device,
+                            dtype=torch.float32,
+                        ),
+                        "affordance_anchor": torch.as_tensor(
+                            source["affordance_anchor"] if "affordance_anchor" in source else np.zeros((len(p), 5, 3), np.float32),
+                            device=device,
+                        ),
+                        "affordance_confidence": torch.as_tensor(
+                            source["affordance_confidence"] if "affordance_confidence" in source else np.zeros((len(p), 5), np.float32),
+                            device=device,
+                        ),
+                        "label_source": str(source["label_source"]) if "label_source" in source else "",
+                        "label_sha256": str(source["label_sha256"]) if "label_sha256" in source else "",
                     }
                 )
             self.paths.append(str(path))
         if not self.clips:
-            raise ValueError(f"no object_reference_v1 clips in {cache}/{split}")
+            raise ValueError(f"no current object-reference clips in {cache}/{split}")
         self.lengths = torch.tensor([len(c["time"]) for c in self.clips], device=device)
         self.dt = dt
         maximum = int(self.lengths.max())
@@ -276,13 +371,21 @@ class ObjectReferenceLibrary:
         def padded(name):
             return torch.stack(
                 [
-                    torch.cat((c[name], c[name][-1:].expand(maximum - len(c[name]), -1)))
+                    torch.cat(
+                        (
+                            c[name],
+                            c[name][-1:].expand(maximum - len(c[name]), *c[name].shape[1:]),
+                        )
+                    )
                     for c in self.clips
                 ]
             )
 
         self.positions, self.quaternions = padded("position"), padded("quaternion")
-
+        self.affordances = padded("affordance")
+        self.affordance_anchors = padded("affordance_anchor")
+        self.affordance_confidence = padded("affordance_confidence")
+        self.affordance_valid = padded("affordance_valid")
         def tangents(data):
             value = torch.zeros_like(data)
             value[:, 1:-1] = (data[:, 2:] - data[:, :-2]) * 0.5
@@ -307,9 +410,7 @@ class ObjectReferenceLibrary:
             device=device,
         )
         self.cache_root = Path(cache)
-        self.reach_candidates = torch.as_tensor(
-            np.load(obj / "reach_candidates.npy"), device=device
-        )
+        self.surface_points = torch.as_tensor(np.load(obj / "points.npy"), device=device)
 
     def at(self, ids, seconds):
         """Batched C1 quaternion Hermite spline with quiet constant endpoint extension."""
@@ -375,6 +476,31 @@ class ObjectReferenceLibrary:
             valid=self.landmark_valid[ids],
         )
 
+    def affordance_at(self, ids, seconds):
+        lengths = self.lengths[ids]
+        time = seconds.clamp_min(0).minimum((lengths - 1) * self.dt)
+        index = (time / self.dt).floor().long().minimum((lengths - 2).clamp_min(0))
+        nxt = (index + 1).minimum(lengths - 1)
+        alpha = (time / self.dt - index).clamp(0, 1)
+        field = self.affordances[ids, index] * (1 - alpha[..., None]) + self.affordances[
+            ids, nxt
+        ] * alpha[..., None]
+        anchors = self.affordance_anchors[ids, index] * (1 - alpha[..., None, None]) + self.affordance_anchors[
+            ids, nxt
+        ] * alpha[..., None, None]
+        confidence = self.affordance_confidence[ids, index] * (1 - alpha[..., None]) + self.affordance_confidence[
+            ids, nxt
+        ] * alpha[..., None]
+        valid = self.affordance_valid[ids, index] * (1 - alpha) + self.affordance_valid[
+            ids, nxt
+        ] * alpha
+        return dict(
+            field=field,
+            anchor=anchors,
+            confidence=confidence,
+            valid=valid.clamp(0, 1),
+        )
+
     def goals(self, state, ids, task, future=(0.0, 0.1, 0.2, 0.4)):
         from ..models import state as st
         from ..rotations import apply, conj, mul, rot6d
@@ -390,7 +516,34 @@ class ObjectReferenceLibrary:
         rot_delta = rot6d(mul(qi, ref["quaternion"]))
         rel_linear = apply(qi, ref["linear_velocity"])
         rel_angular = apply(qi, ref["angular_velocity"])
-        return torch.cat((pos_delta, rot_delta, rel_linear, rel_angular), -1)
+        affordance = self.affordance_at(
+            ids[:, None].expand(-1, len(future)), task[:, None, 7] + offsets
+        )
+        anchor_world = ref["position"][..., None, :] + apply(
+            ref["quaternion"][..., None, :].expand(-1, -1, 5, -1), affordance["anchor"]
+        )
+        anchor_relative = apply(
+            qi[..., None, :].expand(-1, -1, 5, -1),
+            anchor_world - state[:, st.WP][:, None, None, :],
+        )
+        aff_features = torch.cat(
+            (
+                anchor_relative.flatten(-2),
+                affordance["confidence"],
+                affordance["valid"][..., None],
+            ),
+            -1,
+        )
+        return torch.cat(
+            (
+                pos_delta,
+                rot_delta,
+                rel_linear,
+                rel_angular,
+                aff_features,
+            ),
+            -1,
+        )
 
     def sample(self, count):
         return torch.randint(len(self.clips), (count,), device=self.device)

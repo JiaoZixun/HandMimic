@@ -15,7 +15,6 @@ def parser():
         "doctor",
         "prepare",
         "prepare-viz",
-        "check-grasp",
         "upgrade-cache",
         "train",
         "evaluate",
@@ -110,10 +109,6 @@ def main():
 
         for split in ("train", "val", "test") if a.split == "all" else (a.split,):
             print(json.dumps(prepare_viz(cfg, split), indent=2))
-    elif a.command == "check-grasp":
-        from .object_feasibility import check_grasp
-
-        print(json.dumps(check_grasp(cfg), indent=2))
     elif a.command == "upgrade-cache":
         from .data.derived import upgrade_cache
 

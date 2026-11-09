@@ -3,6 +3,7 @@
 import torch
 from torch.nn import functional as F
 from .models import state as st
+from .rewards import failure
 
 
 def controls(state):
@@ -34,15 +35,18 @@ def collect_interventions(env, snapshot, geometry, context, steps=4):
         env.restore(snapshot)
         states = [start.clone()]
         infos = []
+        failures = []
         for _ in range(steps):
             nxt, info = env.step(action)
             if not info["valid"].all():
                 raise ValueError("invalid simulator intervention")
             states.append(nxt.clone())
             infos.append(info)
+            failures.append(failure(nxt, clearance=info["clearance"]))
         branches[name] = dict(
             states=torch.stack(states),
             actions=action[None].expand(steps, -1, -1).clone(),
+            failures=torch.stack(failures),
             info={
                 key: torch.stack([item[key] for item in infos])
                 for key in (
@@ -66,8 +70,12 @@ def response_vector(state, info, context, dt):
         (
             state[:, st.OV],
             state[:, st.OW] * 0.05,
+            info["normal_load"][:, :6] / weight,
+            info["normal_load"][:, 6:7] / weight,
             info["impulse"][:, :6].sum(-2) / (weight * dt),
             info["impulse"][:, 6] / (weight * dt),
+            info["angular_impulse"][:, :6].sum(-2) / (weight * dt * 0.05),
+            info["angular_impulse"][:, 6] / (weight * dt * 0.05),
             info["clearance"][:, None] / 0.03,
         ),
         -1,
@@ -102,7 +110,7 @@ def paired_response_loss(world, batch):
             branch["actions"],
             batch["context"],
             batch["geometry"],
-            torch.zeros_like(branch["info"]["opposed"], dtype=torch.bool),
+            branch["failures"],
             branch["info"]["contacts"],
             loads=branch["info"]["normal_load"],
             impulses=branch["info"]["impulse"],
