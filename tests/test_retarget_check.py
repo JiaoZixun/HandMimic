@@ -85,3 +85,10 @@ def test_final_hold_measures_fall_latency_in_positive_physics_time():
     assert result["drop_event"]["confirmation_elapsed_s"] == 0.16
     assert result["observation_duration_s"] == 2.0
     assert not result["drop_time_right_censored"]
+    # A shifted object can still be held: displacement alone is not a drop.
+    arrays["normal_load"][:, 1] = 1
+    arrays["hand_support_ratio"][:] = 1
+    supported = summarize(clip, "final_hold", frames, arrays, 0)
+    assert supported["downward_slip_event"]["elapsed_s"] == 0.08
+    assert supported["time_to_drop_s"] is None
+    assert supported["drop_time_right_censored"]

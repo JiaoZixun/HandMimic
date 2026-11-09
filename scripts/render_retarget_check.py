@@ -69,7 +69,7 @@ def render_reverse(root, cache, report, playback_rate):
                         cv2.putText(panel, load, (10, 451), cv2.FONT_HERSHEY_SIMPLEX,
                                     0.38, (245, 245, 245), 1, cv2.LINE_AA)
                         dropped = clip["time_to_drop_s"]
-                        label = f"Downward slip >2cm starts t={dropped:.2f}s" if dropped is not None else "No sustained >2cm downward slip observed"
+                        label = f"Drop starts t={dropped:.2f}s (slip + support loss)" if dropped is not None else "No sustained drop observed in this rollout"
                         cv2.putText(panel, label, (10, 473), cv2.FONT_HERSHEY_SIMPLEX,
                                     0.38, (80, 210, 250), 1, cv2.LINE_AA)
                     panels.append(panel)

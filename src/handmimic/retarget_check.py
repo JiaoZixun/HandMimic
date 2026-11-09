@@ -117,7 +117,8 @@ def summarize(clip, protocol, frames, arrays, reset_clearance, expected_frames=N
                     source_frame=int(frames[step]), in_stage3=bool(frames[step] >= transport))
 
     loss_event = event(~supportive)
-    drop_event = event(downward_error > 0.02)
+    slip_event = event(downward_error > 0.02)
+    drop_event = event((downward_error > 0.02) & ~supportive)
     table_event = event(arrays["table_support_ratio"] > 0.15)
     if not arrays["valid"].all():
         reason = "invalid_simulation"
@@ -174,6 +175,7 @@ def summarize(clip, protocol, frames, arrays, reset_clearance, expected_frames=N
         longest_certified_bearing_s=longest_run(arrays["bearing"][stage3]) * dt,
         initial_support_established_within_01s=bool(supportive[1:1 + sustained_frames].any()),
         support_loss_event=loss_event,
+        downward_slip_event=slip_event,
         drop_event=drop_event,
         table_contact_event=table_event,
         time_to_drop_s=drop_event["elapsed_s"] if drop_event else None,
@@ -345,6 +347,7 @@ def main():
             phases="first 0.1s of human contact confidence >0.4; then first 0.1s of measured object origin lift >25mm",
             success="at least 0.2s available; >=90% post-step transport frames valid, >5mm table clearance, table impulse <15% weight impulse, loaded hand contact, <5cm object position and hand-relative errors; final frame passes; no failure run >=0.1s",
             strict_bearing="existing bearing_certificate, reported separately; not required for follows metric",
+            drop="downward displacement >2cm from reference hand-object relation AND failure of support condition (valid, clearance>5mm, table impulse<15% weight impulse, hand normal load>2% weight, upward hand impulse>45% weight impulse); both persist >=0.1s; onset and confirmation times are separate",
             limitation="transport_only starts from a kinematic retarget pose, which may penetrate; it does not certify a dynamically attainable grasp"),
         provenance=dict(git_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
             cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
