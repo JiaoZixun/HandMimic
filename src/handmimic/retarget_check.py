@@ -76,16 +76,19 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
     follows = carried & (position_error < 0.05) & (relative_error < 0.05)
     total = len(clip["states"]) - max(transport, int(frames[0]) + 1)
     count = int(stage3.sum())
+    eligible = total * dt >= 0.2
     good = follows[stage3]
     carried_count = int(carried[stage3].sum())
     coverage = int(good.sum()) / max(1, total)
-    success = (count == total and total * dt >= 0.2 and bool(good[-1])
+    success = (count == total and eligible and bool(good[-1])
                and coverage >= 0.9 and longest_run(~good) * dt < 0.1)
     loss = first_sustained(~carried[stage3], max(1, int(np.ceil(0.1 / dt))))
     ground = first_sustained(~airborne[stage3], max(1, int(np.ceil(0.1 / dt))))
     stage_frames = frames[stage3]
     if not arrays["valid"].all():
         reason = "invalid_simulation"
+    elif not eligible:
+        reason = "insufficient_transport_duration"
     elif success:
         reason = "carried_and_followed"
     elif carried_count == 0:
@@ -114,6 +117,9 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
         reset_frame=int(frames[0]), reset_min_hand_collision_distance_m=reset_clearance,
         reset_penetrates_over_1mm=reset_clearance < -0.001,
         expected_transport_steps=total, executed_transport_steps=count,
+        transport_duration_eligible=eligible,
+        transport_all_frames_carried=bool(count == total and carried[stage3].all()),
+        continuous_carry_at_least_02s=bool(eligible and count == total and carried[stage3].all()),
         valid_transport_steps=int(arrays["valid"][stage3].sum()),
         carried_and_followed=bool(success), failure_reason=reason,
         transport_follow_fraction=coverage,
@@ -135,9 +141,13 @@ def summarize(clip, protocol, frames, arrays, reset_clearance):
     if count:
         start = max(0, np.flatnonzero(stage3)[0] - 1)
         delta = (actual[-1, st.OP] - actual[start, st.OP]).numpy()
+        wrist_delta = (actual[-1, st.WP] - actual[start, st.WP]).numpy()
         expected = ref[-1, st.OP] - ref[start, st.OP]
         result.update(
             transport_object_net_motion_m=delta.tolist(),
+            transport_wrist_net_motion_m=wrist_delta.tolist(),
+            transport_hand_object_motion_cosine=float(np.dot(delta, wrist_delta) /
+                max(1e-8, np.linalg.norm(delta) * np.linalg.norm(wrist_delta))),
             transport_reference_net_motion_m=expected.tolist(),
             transport_final_object_error_m=float(position_error[-1]),
             transport_final_clearance_m=float(arrays["clearance"][-1]),
@@ -218,6 +228,8 @@ def replay_group(clips, args):
 def aggregate(results):
     expected = sum(r["expected_transport_steps"] for r in results)
     return dict(sequences=len(results), successes=sum(r["carried_and_followed"] for r in results),
+                duration_eligible_sequences=sum(r["transport_duration_eligible"] for r in results),
+                continuous_carry_sequences=sum(r["continuous_carry_at_least_02s"] for r in results),
                 valid_transport_steps=sum(r["valid_transport_steps"] for r in results),
                 expected_transport_steps=expected,
                 penetrating_initializations=sum(r["reset_penetrates_over_1mm"] for r in results),
