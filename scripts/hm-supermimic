@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+TASK_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# This branch's original-protocol experiments are fixed to physical GPU 1.
+export CUDA_VISIBLE_DEVICES=1
+export PYTHONPATH="$TASK_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+cd "$TASK_ROOT"
+exec /data1/jiaozx/DexEffect/.venv/bin/python -m handmimic.origin_supermimic.cli "$@"

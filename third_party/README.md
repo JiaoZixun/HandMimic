@@ -15,3 +15,10 @@ HandMimic implements its own Inspire state, dynamics, replay, rewards and traine
 Inspire URDF/meshes originate from [dex-retargeting](https://github.com/dexsuite/dex-retargeting) commit `3f56141bc8bd2760d5e452e382937269554ebb21`; their license is preserved at `assets/robots/inspire_hand/LICENSE.txt`. The retargeting library is an external local dependency. No GPL DexYCB example source is copied.
 
 DexEffect provides the existing Python runtime, MJLab checkout, and external object hull assets. Current MJLab commit: `0fb8a68` (see `hm doctor` for the actual import location). DexYCB, YCB object files and MANO parameters remain external under their original terms.
+
+The `origin-supermimic` branch adds an isolated paper-tracking implementation in
+`src/handmimic/origin_supermimic/`. Its replay and schedule files directly adapt the
+MIT SuperMimic-Repro-Sim2Real files pinned above; the mathematical heads and learning
+loop follow that reproduction and the paper. This source is a third-party reproduction,
+not an author-official release. See `docs/ORIGIN_SUPERMIMIC.md` for exact paper settings,
+implementation choices, Inspire morphology adaptations, and license attribution.

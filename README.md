@@ -1,5 +1,21 @@
 # HandMimic
 
+当前 `origin-supermimic` 分支的正式方案为**原始 SuperMimic 纯运动跟踪适配**：
+保留论文网络、八项跟踪奖励和 WM/BPTT/critic 训练流程，当前物体的20/2/4条手部序列，
+500个向量控制步，物理GPU 1。完整来源、参数、手部适配和复现限制见
+[原始 SuperMimic 实现说明](docs/ORIGIN_SUPERMIMIC.md)。本次交付不启动正式训练。
+
+```bash
+scripts/hm-supermimic audit
+scripts/hm-supermimic train --config configs/origin_supermimic_can_500.yaml
+scripts/hm-supermimic evaluate \
+  --checkpoint runs/origin_supermimic_002_master_chef_can_500_gpu1/final.pt \
+  --output runs/origin_supermimic_002_master_chef_can_500_gpu1/evaluation
+```
+
+以下内容保留为 legacy manipulation 实验说明；其 `scripts/hm` 和
+`train_then_evaluate.py` 入口不用于 `origin-supermimic` 实验。
+
 DexYCB 人手 HOI → Inspire 右手，保留一个联合手—物世界模型和 SuperMimic 风格的在线仿真采样、多步模型拟合、BPTT 策略更新。当前实现依据 [2026-11-05 抓握与搬运方案](docs/HandMimic_Physics_Grasp_Transport_Implementation_Plan_20261105.md) 改为连续的接近、掌侧包络、承载离桌与搬运。实现和检查记录见 [v2 实施记录](docs/implementation_v2_20261105.md)。
 
 **v2 不是旧 checkpoint 的续训。** 缓存、动作语义、接触标签、WM 和任务状态均已版本化，v1 checkpoint 拒绝加载到 v2。旧实验结果见 [历史评估](docs/evaluation_20261105.md)；工程检查不表示已经学会抓取。
