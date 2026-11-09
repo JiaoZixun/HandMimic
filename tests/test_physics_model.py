@@ -297,11 +297,12 @@ def test_replay_source_holdout_and_resets():
         check_checkpoint({"version": 1})
 
 
-def test_warp_native_substep_contacts_and_dynamic_restore(scene):
+@pytest.mark.parametrize("substeps", [4, 10])
+def test_warp_native_substep_contacts_and_dynamic_restore(scene, substeps):
     if not torch.cuda.is_available():
         pytest.skip("GPU 1 needed for Warp contact parity")
-    native = HandObjectEnv(scene)
-    warp = HandObjectEnv(scene, backend="warp", device="cuda:0")
+    native = HandObjectEnv(scene, substeps=substeps)
+    warp = HandObjectEnv(scene, backend="warp", device="cuda:0", substeps=substeps)
     s = tabletop(native)
     warp.reset(s.to("cuda:0"))
     a = torch.zeros(1, 12)
@@ -359,3 +360,22 @@ def test_joint_wm_fits_real_executed_target_window(scene):
     final = float(wm.window_loss(ss, aa, context, geometry, failure, **options)[0].detach())
     assert final < first * 0.65, (first, final)
     env.close()
+
+
+def test_parallel_interventions_share_initial_state_and_fit_wm(scene):
+    from handmimic.interventions import CONTROL_NAMES, collect_interventions, paired_response_loss
+    base = HandObjectEnv(scene)
+    initial = tabletop(base)
+    env = HandObjectEnv(scene, num_envs=len(CONTROL_NAMES))
+    try:
+        batch = collect_interventions(env, base.snapshot(), cube_geometry(), base.context, steps=2)
+        for branch in batch["branches"].values():
+            torch.testing.assert_close(branch["states"][0], initial)
+        world = WorldModel(32)
+        loss = paired_response_loss(world, batch)
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert all(torch.isfinite(p.grad).all() for p in world.parameters() if p.grad is not None)
+    finally:
+        base.close()
+        env.close()

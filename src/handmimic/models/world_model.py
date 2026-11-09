@@ -297,6 +297,7 @@ class WorldModel(nn.Module):
         opposed=None,
         targets=None,
         slips=None,
+        return_final=False,
     ):
         s = states[0]
         errors = []
@@ -363,4 +364,6 @@ class WorldModel(nn.Module):
             contact_loss=contact_loss.detach(),
             failure_loss=failure_loss.detach(),
         )
+        if return_final:
+            return loss, metrics, (s, info)
         return loss, metrics

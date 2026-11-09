@@ -31,7 +31,7 @@ from .object_task import (
 )
 from .replay import BatchedReplay
 from .schema import OBJECT_CHECKPOINT_VERSION, object_metadata, check_object_checkpoint
-from .interventions import collect_interventions, paired_response_loss, response_report
+from .interventions import CONTROL_NAMES, collect_interventions, paired_response_loss, response_report
 
 
 @contextmanager
@@ -74,9 +74,10 @@ class ObjectTrajectoryTrainer:
             cfg.dt,
             cfg.grasp_buffer_seconds,
             cfg.object_id,
+            use_affordance=cfg.use_affordance,
         )
         latest_finish = (
-            cfg.grasp_buffer_seconds
+            cfg.grasp_timeout
             + (self.lib.lengths - 1) * cfg.dt
             + cfg.hold_seconds
         )
@@ -129,11 +130,18 @@ class ObjectTrajectoryTrainer:
             "src/handmimic/object_runner.py",
             "src/handmimic/object_trainer.py",
             "src/handmimic/models/object_policy.py",
+            "src/handmimic/envs/physics.py",
+            "src/handmimic/envs/control.py",
+            "src/handmimic/envs/contacts.py",
+            "src/handmimic/interventions.py",
+            "src/handmimic/replay.py",
         )
         (self.run / "git_revision.json").write_text(
             json.dumps(
                 dict(
                     revision=revision,
+                    torch_version=torch.__version__,
+                    torch_cuda_version=torch.version.cuda,
                     source_sha256={
                         name: hashlib.sha256((Path(__file__).resolve().parents[2] / name).read_bytes()).hexdigest()
                         for name in source_files
@@ -173,6 +181,23 @@ class ObjectTrajectoryTrainer:
         self.validation_pairs = []
         self.last_validation = {}
         self.last_action_trust = 0.0
+        self.gradient_sources = None
+        coverage = Path(cfg.paths.affordance_cache) / str(cfg.object_id) / "train" / "coverage.json"
+        if cfg.use_affordance and not coverage.exists():
+            raise FileNotFoundError("prepare-affordance must report label coverage before training")
+        if coverage.exists():
+            report = json.loads(coverage.read_text())
+            (self.run / "label_coverage.json").write_text(json.dumps(report, indent=2))
+            for item in report:
+                print(json.dumps(dict(label_coverage=item, use_affordance=cfg.use_affordance)), flush=True)
+
+    def sync_time(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return time.monotonic()
+
+    def diagnostic_due(self, iteration, interval):
+        return iteration + 1 >= self.cfg.warmup_iterations and (iteration + 1) % interval == 0
 
     def wm_update(self, iteration):
         metrics = {}
@@ -194,7 +219,7 @@ class ObjectTrajectoryTrainer:
                 targets=b["targets"],
                 slips=b["slip"],
             )
-            if self.pairs:
+            if self.pairs and iteration % self.cfg.response_fit_every == 0:
                 response = paired_response_loss(self.wm, random.choice(self.pairs))
                 loss = loss + self.cfg.response_weight * response
                 terms["paired_response_loss"] = response.detach()
@@ -225,11 +250,7 @@ class ObjectTrajectoryTrainer:
             estimate_loss.backward()
             self.oe.step()
             terms["evidence_loss"] = estimate_loss.detach()
-            metrics = {k: float(v) for k, v in terms.items()}
-        if iteration % self.cfg.response_every == 0:
-            metrics.update(self.collect_pairs())
-        if iteration % self.cfg.validation_every == 0:
-            metrics.update(self.validate_world())
+        metrics = {k: float(v) for k, v in terms.items()}
         return metrics
 
     @torch.no_grad()
@@ -240,7 +261,7 @@ class ObjectTrajectoryTrainer:
         if self.response_env is None:
             self.response_env = HandObjectEnv(
                 self.lib.object_dir / "scene.xml",
-                n,
+                n * len(CONTROL_NAMES),
                 self.cfg.backend,
                 self.cfg.device,
                 self.cfg.dt,
@@ -266,6 +287,10 @@ class ObjectTrajectoryTrainer:
                 self.cfg.response_steps,
             )
             data["source_clip"] = r.ids[ids].clone()
+            if validation:
+                self.gradient_sources = dict(snapshot=r.env.snapshot(ids), states=r.env.state()[ids],
+                                             task=r.task[ids].clone(), history=r.history[ids].clone(),
+                                             clip=r.ids[ids].clone(), geometry=r.geometry[ids], context=r.context[ids])
             pool = self.validation_pairs if validation else self.pairs
             pool.append(data)
             del pool[:-4]
@@ -370,6 +395,70 @@ class ObjectTrajectoryTrainer:
             for t, p in zip(self.target_critic.parameters(), self.critic.parameters()):
                 t.lerp_(p, self.cfg.target_critic_tau)
         return float(loss.detach())
+
+    def validate_gradient(self):
+        """Equal action displacements along/against WM gradients, in held-out physics."""
+        source = self.gradient_sources
+        n, groups = len(source["clip"]), len(CONTROL_NAMES)
+        from .object_runner import empty_info
+        with torch.enable_grad(), frozen(self.wm, self.estimator, self.critic, self.actor):
+            state, task = source["states"], source["task"]
+            base = self.actor(source["history"], self.lib.goals(state, source["clip"], task), source["geometry"]).detach()
+            differentiable_action = base.clone().requires_grad_()
+            previous = empty_info(state, source["context"], self.cfg.dt)
+            objective, survival = state.new_zeros(n), state.new_ones(n)
+            for index in range(self.cfg.response_steps):
+                predicted, info = self.wm._step(state, differentiable_action, source["context"], source["geometry"], True)
+                memory = update_task(predicted, task, physical_bearing(info), self.lib, source["clip"], self.cfg.dt)
+                value, continuation, _ = self.reward.transition(
+                    state, predicted, task, memory, source["clip"], source["geometry"], previous,
+                    info, differentiable_action, imagined=True)
+                objective = objective + self.cfg.gamma**index * survival * value
+                survival = survival * continuation
+                state, task, previous = predicted, memory, info
+            gradient = torch.autograd.grad(objective.sum(), differentiable_action)[0]
+            norm = gradient.norm(dim=-1, keepdim=True)
+            direction = gradient / norm.clamp_min(1e-8)
+            radius = ((1 - base.abs()) / direction.abs().clamp_min(1e-8)).amin(-1, keepdim=True)
+            radius = radius.clamp(max=self.cfg.gradient_epsilon) * 0.99
+        with torch.no_grad():
+            snapshot = {k: v.repeat(groups, *([1] * (v.ndim - 1))) for k, v in source["snapshot"].items()}
+            self.response_env.restore(snapshot)
+            state = self.response_env.state()
+            task = source["task"].repeat(groups, 1)
+            clip = source["clip"].repeat(groups)
+            geometry = source["geometry"].repeat(groups, 1)
+            actions = base.repeat(groups, 1)
+            actions[:n] = base + radius * direction
+            actions[n:2*n] = base - radius * direction
+            total = state.new_zeros(len(state))
+            previous = None
+            alive = torch.ones_like(total)
+            from .object_runner import empty_info
+            from .starts import bearing_certificate
+            from .rewards import failure
+            previous = empty_info(state, source["context"].repeat(groups, 1), self.cfg.dt)
+            for index in range(self.cfg.response_steps):
+                nxt, info = self.response_env.step(actions)
+                memory = update_task(nxt, task, bearing_certificate(info).float(), self.lib, clip, self.cfg.dt)
+                failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
+                value, continuation, _ = self.reward.transition(
+                    state, nxt, task, memory, clip, geometry, previous, info, actions,
+                    success=torch.zeros_like(failed), failed=failed)
+                total += self.cfg.gamma**index * alive * value
+                alive *= continuation
+                state, task, previous = nxt, memory, info
+            delta = total[:n] - total[n:2*n]
+            informative = (norm[:, 0] > 1e-8) & torch.isfinite(delta) & (delta.abs() > 1e-6)
+            report = dict(samples=n, informative_count=int(informative.sum()), epsilon=self.cfg.gradient_epsilon,
+                          parameterization="equal L2 action displacements within actuator bounds", actual_radius=radius[:, 0].tolist(),
+                          positive_return=total[:n].tolist(), negative_return=total[n:2*n].tolist(),
+                          return_difference=delta.tolist(),
+                          direction_accuracy=float((delta[informative] > 0).float().mean()) if informative.any() else None)
+            (self.run / "gradient_validation.json").write_text(json.dumps(report, indent=2))
+            return dict(gradient_informative_count=report["informative_count"],
+                        gradient_direction_accuracy=report["direction_accuracy"] or 0.0,
+                        gradient_return_difference=float(delta.mean()))
 
     def actor_update(self):
         b = self.replay.sample(
@@ -488,20 +577,30 @@ class ObjectTrajectoryTrainer:
             for iteration in range(self.start, self.cfg.iterations):
                 if self.cfg.max_minutes and time.monotonic() - started >= self.cfg.max_minutes * 60:
                     break
-                tick = time.monotonic()
+                tick = self.sync_time()
                 metrics = self.runner.collect(
                     self.actor, self.estimator, self.reward, self.replay, iteration
                 )
-                metrics["collect_seconds"] = time.monotonic() - tick
+                metrics["collect_seconds"] = self.sync_time() - tick
                 wm_started = time.monotonic()
                 metrics.update(self.wm_update(iteration))
-                metrics["wm_seconds"] = time.monotonic() - wm_started
+                metrics["wm_seconds"] = self.sync_time() - wm_started
+                diagnostic_started = time.monotonic()
+                if self.diagnostic_due(iteration, self.cfg.response_every):
+                    pair_started = time.monotonic()
+                    metrics.update(self.collect_pairs())
+                    metrics["response_collect_seconds"] = self.sync_time() - pair_started
+                if self.diagnostic_due(iteration, self.cfg.validation_every):
+                    metrics.update(self.validate_world())
+                if self.gradient_sources is not None and self.diagnostic_due(iteration, self.cfg.gradient_every):
+                    metrics.update(self.validate_gradient())
+                metrics["diagnostic_seconds"] = self.sync_time() - diagnostic_started
                 actor_started = time.monotonic()
                 if iteration >= self.cfg.warmup_iterations:
                     metrics["critic_loss"] = self.critic_update()
                     for _ in range(self.cfg.actor_updates):
                         metrics.update(self.actor_update())
-                metrics["actor_critic_seconds"] = time.monotonic() - actor_started
+                metrics["actor_critic_seconds"] = self.sync_time() - actor_started
                 metrics.update(
                     iteration=iteration,
                     seconds=time.monotonic() - tick,
@@ -509,6 +608,8 @@ class ObjectTrajectoryTrainer:
                     env_steps=(iteration + 1) * self.cfg.collect_steps * self.cfg.num_envs,
                     imagination_horizon=self.horizon,
                     effective_actor_updates=self.actor_updates,
+                    env_steps_per_second=self.cfg.collect_steps * self.cfg.num_envs / max(time.monotonic() - tick, 1e-6),
+                    cuda_memory_gb=torch.cuda.max_memory_allocated(self.device) / 2**30 if self.device.type == "cuda" else 0,
                 )
                 print(json.dumps(metrics), flush=True)
                 with (self.run / "metrics.jsonl").open("a") as f:

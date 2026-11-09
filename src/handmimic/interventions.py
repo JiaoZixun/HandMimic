@@ -6,6 +6,11 @@ from .models import state as st
 from .rewards import failure
 
 
+CONTROL_NAMES = ("hold", "close", "open", "lift", "translate", "rotate") + tuple(
+    f"finger_{finger}_{direction}" for finger in range(6) for direction in ("plus", "minus")
+)
+
+
 def controls(state):
     upper = state.new_tensor([1.308, 0.5997, 1.47, 1.47, 1.47, 1.47])
     hold = torch.cat((state.new_zeros(len(state), 6), 2 * state[:, st.TJ] / upper - 1), -1)
@@ -23,43 +28,41 @@ def controls(state):
         if name == "rotate":
             a[:, 5] = 0.15
         out[name] = a
+    for finger in range(6):
+        for direction, sign in (("plus", 1), ("minus", -1)):
+            a = hold.clone()
+            a[:, 6 + finger] = (a[:, 6 + finger] + sign * 0.25).clamp(-1, 1)
+            out[f"finger_{finger}_{direction}"] = a
     return out
 
 
 @torch.no_grad()
 def collect_interventions(env, snapshot, geometry, context, steps=4):
-    env.restore(snapshot)
+    """Execute every action branch in parallel from identical physical snapshots."""
+    n, groups = len(geometry), len(CONTROL_NAMES)
+    expanded = {k: v.repeat(groups, *([1] * (v.ndim - 1))) for k, v in snapshot.items()}
+    env.restore(expanded)
     start = env.state()
+    action = torch.cat(list(controls(start[:n]).values()))
+    states, infos, failures = [start.clone()], [], []
+    for _ in range(steps):
+        nxt, info = env.step(action)
+        # Keep finite failed trajectories and their failure labels.
+        failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
+        states.append(torch.nan_to_num(nxt).clone())
+        infos.append(info)
+        failures.append(failed)
+    states, failures = torch.stack(states), torch.stack(failures)
     branches = {}
-    for name, action in controls(start).items():
-        env.restore(snapshot)
-        states = [start.clone()]
-        infos = []
-        failures = []
-        for _ in range(steps):
-            nxt, info = env.step(action)
-            if not info["valid"].all():
-                raise ValueError("invalid simulator intervention")
-            states.append(nxt.clone())
-            infos.append(info)
-            failures.append(failure(nxt, clearance=info["clearance"]))
+    for index, name in enumerate(CONTROL_NAMES):
+        rows = slice(index * n, (index + 1) * n)
         branches[name] = dict(
-            states=torch.stack(states),
-            actions=action[None].expand(steps, -1, -1).clone(),
-            failures=torch.stack(failures),
-            info={
-                key: torch.stack([item[key] for item in infos])
-                for key in (
-                    "normal_load",
-                    "contacts",
-                    "impulse",
-                    "angular_impulse",
-                    "opposed",
-                    "slip",
-                    "targets",
-                    "clearance",
-                )
-            },
+            states=states[:, rows],
+            actions=action[rows][None].expand(steps, -1, -1).clone(),
+            failures=failures[:, rows],
+            info={key: torch.stack([item[key][rows].clone() for item in infos])
+                  for key in ("normal_load", "contacts", "impulse", "angular_impulse",
+                              "opposed", "slip", "targets", "clearance")},
         )
     return dict(branches=branches, geometry=geometry, context=context)
 
@@ -83,76 +86,46 @@ def response_vector(state, info, context, dt):
 
 
 def paired_response_loss(world, batch):
-    prediction = {}
-    truth = {}
-    ordinary = []
-    for name, branch in batch["branches"].items():
-        state = branch["states"][0]
-        for i, action in enumerate(branch["actions"]):
-            state, info = world.step(
-                state,
-                action,
-                batch["context"],
-                batch["geometry"],
-                True,
-                targets=branch["info"]["targets"][i],
-            )
-        prediction[name] = response_vector(state, info, batch["context"], world.dt)
-        truth[name] = response_vector(
-            branch["states"][-1],
-            {k: v[-1] for k, v in branch["info"].items()},
-            batch["context"],
-            world.dt,
-        )
-        # Each real branch also supplies an ordinary autoregressive transition target.
-        loss, _ = world.window_loss(
-            branch["states"],
-            branch["actions"],
-            batch["context"],
-            batch["geometry"],
-            branch["failures"],
-            branch["info"]["contacts"],
-            loads=branch["info"]["normal_load"],
-            impulses=branch["info"]["impulse"],
-            angular_impulses=branch["info"]["angular_impulse"],
-            opposed=branch["info"]["opposed"],
-            targets=branch["info"]["targets"],
-            slips=branch["info"]["slip"],
-        )
-        ordinary.append(loss)
-    diffs = []
-    for name in prediction:
-        if name == "hold":
-            continue
-        diffs.append(
-            F.smooth_l1_loss(prediction[name] - prediction["hold"], truth[name] - truth["hold"])
-        )
-    return torch.stack(diffs).mean() + 0.25 * torch.stack(ordinary).mean()
+    # One batched autoregressive pass supplies both ordinary and difference supervision.
+    names = list(batch["branches"])
+    branches = list(batch["branches"].values())
+    groups, n = len(branches), len(batch["geometry"])
+    states = torch.cat([b["states"] for b in branches], 1)
+    actions = torch.cat([b["actions"] for b in branches], 1)
+    info = {k: torch.cat([b["info"][k] for b in branches], 1) for k in branches[0]["info"]}
+    context = batch["context"].repeat(groups, 1)
+    geometry = batch["geometry"].repeat(groups, 1)
+    ordinary, _, (state, predicted) = world.window_loss(
+        states, actions, context, geometry,
+        torch.cat([b["failures"] for b in branches], 1), info["contacts"],
+        loads=info["normal_load"], impulses=info["impulse"],
+        angular_impulses=info["angular_impulse"], opposed=info["opposed"],
+        targets=info["targets"], slips=info["slip"], return_final=True,
+    )
+    pred = response_vector(state, predicted, context, world.dt).reshape(groups, n, -1)
+    truth = response_vector(states[-1], {k: v[-1] for k, v in info.items()}, context, world.dt).reshape(groups, n, -1)
+    hold = names.index("hold")
+    return F.smooth_l1_loss(pred - pred[hold:hold+1], truth - truth[hold:hold+1]) + 0.25 * ordinary
 
 
 @torch.no_grad()
 def response_report(world, batch):
-    pred = {}
-    actual = {}
+    names = list(batch["branches"])
+    branches = list(batch["branches"].values())
+    groups, n = len(branches), len(batch["geometry"])
+    state = torch.cat([b["states"][0] for b in branches])
+    actions = torch.cat([b["actions"] for b in branches], 1)
+    context, geometry = batch["context"].repeat(groups, 1), batch["geometry"].repeat(groups, 1)
+    targets = torch.cat([b["info"]["targets"] for b in branches], 1)
+    for i, action in enumerate(actions):
+        state, info = world.step(state, action, context, geometry, True, targets=targets[i])
+    prediction = response_vector(state, info, context, world.dt).reshape(groups, n, -1)
+    truth = response_vector(torch.cat([b["states"][-1] for b in branches]),
+                            {k: torch.cat([b["info"][k][-1] for b in branches]) for k in branches[0]["info"]},
+                            context, world.dt).reshape(groups, n, -1)
+    pred = dict(zip(names, prediction.unbind(0)))
+    actual = dict(zip(names, truth.unbind(0)))
     report = {}
-    for name, branch in batch["branches"].items():
-        state = branch["states"][0]
-        for i, a in enumerate(branch["actions"]):
-            state, info = world.step(
-                state,
-                a,
-                batch["context"],
-                batch["geometry"],
-                True,
-                targets=branch["info"]["targets"][i],
-            )
-        pred[name] = response_vector(state, info, batch["context"], world.dt)
-        actual[name] = response_vector(
-            branch["states"][-1],
-            {k: v[-1] for k, v in branch["info"].items()},
-            batch["context"],
-            world.dt,
-        )
     for name in pred:
         if name == "hold":
             continue

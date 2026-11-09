@@ -8,14 +8,14 @@ ACTION_VERSION = "wrist-increment-stage-conditioned-six-fingers-v3"
 MODEL_VERSION = "joint-hand-contact-com-impulse-v3"
 TASK_VERSION = "event-gated-contact-intent-clock-v3"
 
-OBJECT_REFERENCE_VERSION = 106
-OBJECT_CHECKPOINT_VERSION = 8
+OBJECT_REFERENCE_VERSION = 107
+OBJECT_CHECKPOINT_VERSION = 9
 
 
 def object_metadata():
     return dict(
-        reference="object_reference_v6-complete-temporal-affordance-external-clock",
-        task="external-clock-potential-reward-v4",
+        reference="object_reference_v7-mano-regions-tabletop-prefix",
+        task="bearing-triggered-fixed-rate-clock-v5",
         action="smooth-bounded-inspire-policy-only-v3",
         replay=6,
         model="projected-friction-com-impulse-v4",
@@ -29,7 +29,7 @@ def check_object_checkpoint(checkpoint):
         or checkpoint.get("schema") != object_metadata()
     ):
         raise ValueError(
-            "Object trajectory task requires its own v8 checkpoint; legacy weights are incompatible"
+            "Object trajectory task requires its own v9 checkpoint; legacy weights are incompatible"
         )
 
 

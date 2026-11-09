@@ -26,10 +26,13 @@ class HandObjectEnv:
         dt=0.02,
         substeps=10,
         smooth_actions=False,
+        capture_control=True,
     ):
         self.n, self.device, self.backend = num_envs, torch.device(device), backend
         self.substeps, self.dt = substeps, dt
         self.smooth_actions = smooth_actions
+        self.capture_control = capture_control
+        self.control_graph = None
         self.model = mujoco.MjModel.from_xml_path(str(Path(scene).resolve()))
         self.model.opt.timestep = dt / substeps
         self.root = self.model.body("base").id
@@ -78,6 +81,25 @@ class HandObjectEnv:
         from .contacts import ContactReader
 
         self.contacts = ContactReader(self)
+        if backend == "warp":
+            import warp as wp
+            self.wrist_target = torch.empty(num_envs, 7, device=device)
+            self.wrist_target_wp = wp.from_torch(self.wrist_target)
+
+    def _warp_substeps(self, capturing=False):
+        import warp as wp
+        from .control import wrist_pd
+        for _ in range(self.substeps):
+            wp.launch(wrist_pd, dim=self.n,
+                      inputs=[self.sim.wp_data.qpos, self.sim.wp_data.qvel,
+                              self.wrist_target_wp, wp.from_torch(self.d.xfrc_applied), self.root],
+                      device=str(self.device))
+            if capturing:
+                import mujoco_warp
+                mujoco_warp.step(self.sim.wp_model, self.sim.wp_data)
+            else:
+                self.sim.step()
+            self.contacts.collect()
 
     def state(self):
         if self.backend == "warp":
@@ -157,7 +179,22 @@ class HandObjectEnv:
             if self.backend == "native"
             else None
         )
-        for _ in range(self.substeps):
+        if self.backend == "warp":
+            import warp as wp
+            self.wrist_target.copy_(torch.cat((p, q), -1))
+            if self.capture_control:
+                if self.control_graph is None:
+                    from . import control
+                    wp.load_module(module=control, device=str(self.device))
+                    wp.load_module(module="handmimic.envs.contacts", device=str(self.device))
+                    with wp.ScopedCapture(device=str(self.device)) as capture:
+                        self._warp_substeps(capturing=True)
+                    self.control_graph = capture.graph
+                wp.capture_launch(self.control_graph)
+                self.contacts.steps = self.substeps
+            else:
+                self._warp_substeps()
+        for _ in range(self.substeps if self.backend == "native" else 0):
             s = self.state()
             force = (400 * (p - s[:, st.WP]) - 40 * s[:, st.WV]).clamp(-60, 60)
             # Quaternion error and free-joint angular velocity are both in body frame.

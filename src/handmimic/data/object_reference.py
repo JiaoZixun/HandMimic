@@ -45,11 +45,10 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
     )
     if not len(lifted):
         raise ValueError("no sustained object lift in source sequence")
-    t_move = int(moving[0]) if len(moving) else int(lifted[0])
+    t_move = max(0, int(moving[0]) - 3) if len(moving) else max(0, int(lifted[0]) - 2)
     t_lift = int(lifted[0])
-    task_start = t_lift
-    if task_start - t_move > 12:
-        raise ValueError("object slides or moves too far before lift")
+    # Keep the last stationary frame and the complete lift, rather than starting airborne.
+    task_start = max(0, t_move - 1)
     if floor[0] > 0.01:
         raise ValueError("object is not resting on the calibrated table")
     # Continue to the last valid source frame; the terminal path is brought to rest.
@@ -117,8 +116,7 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
 
 
 def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds=0.5):
-    """Align object-local contact-intent labels without importing robot wrist poses."""
-    frames = len(reference["reference_time"])
+    """Align independent MANO regions using absolute source timestamps."""
     intent_time = np.arange(
         0,
         float(reference["reference_time"][-1]) + grasp_buffer_seconds + dt * 0.5,
@@ -137,28 +135,19 @@ def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds
         )
 
     with np.load(label_path, allow_pickle=False) as labels:
-        required = (
-            "object_id",
-            "dt",
-            "source_start",
-            "source",
-            "intent_anchor",
-            "intent_confidence",
-        )
+        required = ("object_id", "source", "region", "radius", "confidence", "source_time")
         missing = [name for name in required if name not in labels]
         if missing:
-            raise ValueError(f"HOI contact-intent cache is missing {missing}: {label_path}")
-        if int(labels["object_id"]) != raw.get("object_id", 1) or abs(float(labels["dt"]) - dt) > 1e-7:
-            raise ValueError(f"HOI contact-intent object/dt mismatch: {label_path}")
-        label_dt = float(labels["dt"])
-        label_start = int(labels["source_start"])
+            raise ValueError(f"MANO region cache is missing {missing}: {label_path}")
+        if int(labels["object_id"]) != raw.get("object_id", 1):
+            raise ValueError(f"MANO region object mismatch: {label_path}")
         source_time = reference["t_task_start"] + (
             intent_time - grasp_buffer_seconds
         ) / reference["time_scale"]
-        source_frame = np.interp(source_time, raw["source_time"], raw["source_frame"])
-        label_index = (source_frame - label_start) / (30.0 * label_dt)
-        anchor_values = np.asarray(labels["intent_anchor"], np.float32)
-        confidence_values = np.asarray(labels["intent_confidence"], np.float32)
+        label_time = np.asarray(labels["source_time"], np.float64)
+        label_index = np.interp(source_time, label_time, np.arange(len(label_time)))
+        anchor_values = np.asarray(labels["region"], np.float32)
+        confidence_values = np.asarray(labels["confidence"], np.float32)
         if anchor_values.ndim != 3 or anchor_values.shape[1:] != (5, 3):
             raise ValueError(f"invalid HOI contact anchors: {label_path}")
         if confidence_values.shape != anchor_values.shape[:2]:
@@ -171,8 +160,11 @@ def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds
         anchor = anchor_values[lo] * (1 - alpha[:, None, None]) + anchor_values[hi] * alpha[:, None, None]
         confidence = confidence_values[lo] * (1 - alpha[:, None]) + confidence_values[hi] * alpha[:, None]
         confidence = np.clip(confidence, 0, 1)
+        confidence[(source_time < label_time[0]) | (source_time > label_time[-1])] = 0
+        radii = np.asarray(labels["radius"], np.float32)
+        radius = radii[lo] * (1 - alpha[:, None]) + radii[hi] * alpha[:, None]
         d2 = ((anchor[:, :, None, :] - points[None, None, :, :]) ** 2).sum(-1)
-        local_affordance = confidence[:, :, None] * np.exp(-d2 / (2 * 0.025**2))
+        local_affordance = confidence[:, :, None] * np.exp(-d2 / (2 * radius[:, :, None] ** 2))
         affordance = 1 - np.prod(1 - np.clip(local_affordance, 0, 1), axis=1)
 
         affordance_valid = confidence.max(-1) > 0.05
@@ -227,6 +219,8 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
     reports = []
     for name in selected:
         dest = root / split / (name.replace("/", "__") + ".npz")
+        label_path = Path(cfg.paths.affordance_cache) / str(object_id) / split / (name.replace("/", "__") + ".npz")
+        label_hash = hashlib.sha256(label_path.read_bytes()).hexdigest() if label_path.exists() else ""
         if dest.exists():
             with np.load(dest) as d:
                 expected_affordance_frames = len(
@@ -242,6 +236,7 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                 if (
                     int(d["version"]) == OBJECT_REFERENCE_VERSION
                     and len(d["affordance"]) == expected_affordance_frames
+                    and str(d["label_sha256"]) == label_hash
                 ):
                     reports.append(dict(source=name, path=str(dest), reused=True))
                     continue
@@ -258,17 +253,12 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                 cfg.reference_max_speed,
                 cfg.reference_max_angular_speed,
             )
-            legacy_path = (
-                Path(cfg.paths.label_cache)
-                / split
-                / (name.replace("/", "__") + ".npz")
-            )
             data.update(
                 _aligned_labels(
                     raw,
                     data,
                     np.load(objdir / "points.npy"),
-                    legacy_path,
+                    label_path,
                     cfg.dt,
                     cfg.grasp_buffer_seconds,
                 )
@@ -331,6 +321,7 @@ class ObjectReferenceLibrary:
         dt=0.02,
         grasp_buffer_seconds=0.5,
         object_id=1,
+        use_affordance=True,
     ):
         self.device = torch.device(device)
         self.object_id = object_id
@@ -418,6 +409,9 @@ class ObjectReferenceLibrary:
         self.affordance_anchors = padded("affordance_anchor", affordance_maximum)
         self.affordance_confidence = padded("affordance_confidence", affordance_maximum)
         self.affordance_valid = padded("affordance_valid", affordance_maximum)
+        if not use_affordance:
+            for value in (self.affordances, self.affordance_anchors, self.affordance_confidence, self.affordance_valid):
+                value.zero_()
         def tangents(data):
             value = torch.zeros_like(data)
             value[:, 1:-1] = (data[:, 2:] - data[:, :-2]) * 0.5
@@ -487,7 +481,15 @@ class ObjectReferenceLibrary:
     def reference(self, ids, task, offset=0.0):
         from ..rotations import apply, mul
 
-        out = self.at(ids, task[..., 7] + offset)
+        latch = task[..., 9]
+        out = self.at(ids, task[..., 7] + offset * latch)
+        out["position"] = out["position"] * latch[..., None]
+        from ..rotations import normalize
+        identity = torch.zeros_like(out["quaternion"])
+        identity[..., 0] = 1
+        out["quaternion"] = normalize(identity * (1 - latch[..., None]) + out["quaternion"] * latch[..., None])
+        out["linear_velocity"] = out["linear_velocity"] * latch[..., None]
+        out["angular_velocity"] = out["angular_velocity"] * latch[..., None]
         q = task[..., 3:7]
         out["position"] = task[..., :3] + apply(q, out["position"])
         out["quaternion"] = mul(q, out["quaternion"])
@@ -550,7 +552,8 @@ class ObjectReferenceLibrary:
         rel_linear = apply(qi, ref["linear_velocity"])
         rel_angular = apply(qi, ref["angular_velocity"])
         affordance = self.affordance_at(
-            ids[:, None].expand(-1, len(future)), task[:, None, 8] + offsets
+            ids[:, None].expand(-1, len(future)),
+            self.affordance_seconds(task)[:, None] + offsets * task[:, None, 9],
         )
         anchor_world = ref["position"][..., None, :] + apply(
             ref["quaternion"][..., None, :].expand(-1, -1, 5, -1), affordance["anchor"]
@@ -580,3 +583,7 @@ class ObjectReferenceLibrary:
 
     def sample(self, count):
         return torch.randint(len(self.clips), (count,), device=self.device)
+
+    def affordance_seconds(self, task):
+        preparation = task[..., 8].clamp(max=self.grasp_buffer_seconds)
+        return preparation * (1 - task[..., 9]) + (self.grasp_buffer_seconds + task[..., 7]) * task[..., 9]

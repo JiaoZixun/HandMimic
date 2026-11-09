@@ -8,10 +8,11 @@ from .object_task import (
     TASK_DIM,
     FEATURE_DIM,
     ELAPSED,
+    TAU,
+    task_timeouts,
     initial_task,
     update_task,
     features,
-    physical_bearing,
     HardTaskMonitor,
 )
 from .rotations import apply, mul
@@ -103,6 +104,9 @@ class ObjectRunner:
         self.episodes = torch.zeros_like(self.certified)
         self.world_ids = torch.arange(n, device=cfg.device)
         self.monitor = None
+        self.probe_remaining = torch.zeros(n, device=cfg.device, dtype=torch.long)
+        self.probe_delta = torch.zeros(n, 12, device=cfg.device)
+        self.restored_starts = torch.zeros(n, device=cfg.device, dtype=torch.bool)
         self.reset(self.world_ids)
         self.monitor = HardTaskMonitor(
             n,
@@ -145,20 +149,24 @@ class ObjectRunner:
             -1, self.cfg.history, -1
         )
         self.certified[ids] = 0
+        self.probe_remaining[ids] = 0
+        self.restored_starts[ids] = False
         fresh = empty_info(current, self.context[ids], self.cfg.dt)
         for k, v in fresh.items():
             if torch.is_tensor(v):
                 self.last_info[k][ids] = v
         # Restore only actual simulator contact states from the same source clip.
         if not home_only and self.cfg.dynamic_starts:
-            mask = torch.rand(len(ids), device=ids.device) < 0.2
+            mask = torch.rand(len(ids), device=ids.device) < self.cfg.snapshot_start_probability
             selected = ids[mask]
-            saved = self.snapshots.sample(len(selected)) if len(selected) else None
+            stage = None if self.cfg.carry_starts else 1
+            saved = self.snapshots.sample(len(selected), stage=stage, time_column=TAU) if len(selected) else None
             if saved is not None:
                 self.env.restore(saved, selected)
                 self.ids[selected] = saved["clip"]
                 self.task[selected] = saved["task"]
                 self.history[selected] = saved["history"]
+                self.restored_starts[selected] = True
                 # Forces are transient; evaluate the restored state on its next real step.
         if self.monitor is not None:
             self.monitor.reset(
@@ -167,16 +175,15 @@ class ObjectRunner:
                 self.env.state()[ids],
             )
             self.episode_time[ids] = 0
+            if not home_only and self.cfg.dynamic_starts and saved is not None:
+                self.monitor.restore(saved, selected)
+                self.certified[selected] = saved["monitor_steps"]
 
     def timeout(self):
-        return self.task[:, ELAPSED] >= self.cfg.episode_seconds
+        return task_timeouts(self.task, self.cfg)
 
     def advance(self, before, nxt, info, estimator):
-        evidence = (
-            physical_bearing(info)
-            if self.cfg.clock_evidence == "physics_diagnostic"
-            else estimator(before, nxt)
-        )
+        evidence = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip).to(nxt.dtype)
         self.episode_time += self.cfg.dt
         self.task = update_task(nxt, self.task, evidence, self.lib, self.ids, self.cfg.dt)
         self.history = torch.cat((self.history[:, 1:], features(nxt, self.task)[:, None]), 1)
@@ -194,16 +201,16 @@ class ObjectRunner:
             noise = self.cfg.noise * torch.randn_like(action)
             action = torch.tanh(torch.atanh(action.clamp(-0.9999, 0.9999)) + noise)
             # Short real-physics probes are data collection, never supervised policy targets.
-            near = (
-                (self.task[:, ELAPSED] < 0.40)
-                & ((s[:, st.WP] - s[:, st.OP]).norm(dim=-1) < 0.16)
-                & (torch.rand(self.n, device=s.device) < 0.12)
-            )
-            probe = action.clone()
-            progress = ((self.task[:, ELAPSED] - 0.12) / 0.28).clamp(0, 1)
-            close = progress.square() * (3 - 2 * progress)
-            probe[:, 6:] = -1 + 2 * close[:, None]
-            action = torch.where(near[:, None], probe, action)
+            distance = reward.reach(s, self.geometry)[1]
+            contact_before = self.last_info["normal_load"][:, :6].amax(-1) > 0.02 * self.last_info["weight"]
+            trigger = ((distance < 0.06) | contact_before) & (self.probe_remaining == 0)
+            trigger &= torch.rand(self.n, device=s.device) < self.cfg.probe_probability
+            self.probe_remaining[trigger] = self.cfg.probe_steps
+            # Independent wrist and finger directions; duration starts on proximity/contact.
+            self.probe_delta[trigger] = torch.randn(int(trigger.sum()), 12, device=s.device) * 0.25
+            near = self.probe_remaining > 0
+            action = torch.where(near[:, None], (action + self.probe_delta).clamp(-1, 1), action)
+            self.probe_remaining.sub_(1).clamp_min_(0)
             nxt, info = self.env.step(action)
             info["dt"] = self.cfg.dt
             info["probe_type"] = near.to(s.dtype)
@@ -212,7 +219,7 @@ class ObjectRunner:
             hard = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
             self.certified = torch.where(hard, self.certified + 1, 0)
             # Hard training success is checked independently, never from estimator's soft hold.
-            monitored = self.monitor.update(nxt, info, self.task[:, ELAPSED])
+            monitored = self.monitor.update(nxt, info, self.task[:, ELAPSED], task=self.task)
             success = monitored["success"]
             terminal_failure = failed | self.timeout()
             done = terminal_failure | success
@@ -234,7 +241,7 @@ class ObjectRunner:
                 s,
                 nxt,
                 action,
-                failed,
+                terminal_failure,
                 done,
                 info["valid"],
                 info,
@@ -247,12 +254,15 @@ class ObjectRunner:
             replay.advance()
             contact = (info["normal_load"][:, :6].amax(-1) > 0.02 * info["weight"]) & ~done
             for stage, mask in (
+                (0, (distance < 0.08) & ~contact & ~done),
                 (1, contact),
                 (2, (self.certified >= self.cfg.certify_steps) & ~done),
             ):
-                selected = mask.nonzero().flatten()[:4]
+                candidates = mask.nonzero().flatten()
+                selected = candidates[torch.randperm(len(candidates), device=s.device)[:4]]
                 self.snapshots.add(
-                    self.env, selected, self.ids, self.episodes, self.task, self.history, stage
+                    self.env, selected, self.ids, self.episodes, self.task, self.history, stage,
+                    extra=self.monitor.snapshot(selected),
                 )
             for key in self.last_info:
                 if key in info and torch.is_tensor(self.last_info[key]):
@@ -263,8 +273,11 @@ class ObjectRunner:
                 opposed_contact_fraction=info["opposed"],
                 clock_estimate=evidence,
                 snapshot_count=s.new_full((self.n,), len(self.snapshots)),
+                random_start_fraction=self.restored_starts.float(),
+                reference_start_seconds=self.task[:, TAU],
+                early_termination_fraction=(terminal_failure & (self.task[:, ELAPSED] < self.cfg.episode_seconds)).float(),
             )
             out.append({k: torch.nan_to_num(v).mean() for k, v in terms.items()})
             self.reset(done.nonzero().flatten(), iteration)
-            self.episodes += 1
+            self.episodes += done.long()
         return {k: float(torch.stack([x[k] for x in out]).mean()) for k in out[0]}

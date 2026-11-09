@@ -12,7 +12,7 @@ from .data.object_reference import ObjectReferenceLibrary
 from .models import state as st
 from .models.object_policy import ObjectActor
 from .object_runner import ObjectRunner
-from .object_task import BearingEstimator, ELAPSED
+from .object_task import BearingEstimator, ELAPSED, LATCH, LOSS_TIME
 from .rewards import failure
 from .rotations import conj, log, mul
 from .schema import check_object_checkpoint
@@ -39,6 +39,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         cfg.dt,
         cfg.grasp_buffer_seconds,
         cfg.object_id,
+        use_affordance=cfg.use_affordance,
     )
     was_training = actor.training
     actor.eval()
@@ -71,7 +72,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 physical = bearing_certificate(info, cfg.lift_clearance, cfg.max_slip)
                 consecutive = consecutive + 1 if bool(physical[0]) else 0
                 longest = max(longest, consecutive)
-                measured = runner.monitor.update(nxt, info, runner.task[:, ELAPSED])
+                measured = runner.monitor.update(nxt, info, runner.task[:, ELAPSED], task=runner.task)
                 ref = library.reference(runner.ids, runner.monitor.task)
                 pos_error = float((nxt[:, st.OP] - ref["position"]).norm(dim=-1)[0])
                 rot_error = float(
@@ -104,7 +105,8 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 ):
                     if hit:
                         events.setdefault(name, (index + 1) * cfg.dt)
-                failed = bool(failure(nxt, clearance=info["clearance"])[0] | ~info["valid"][0])
+                physical_failure = bool(failure(nxt, clearance=info["clearance"])[0] | ~info["valid"][0])
+                failed = physical_failure or bool(runner.timeout()[0])
                 if failed or bool(measured["success"][0]) or bool(runner.timeout()[0]):
                     break
 
@@ -112,8 +114,10 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
             trajectory_seconds = float((library.lengths[clip_id] - 1) * cfg.dt)
             unexecuted = max(0.0, trajectory_seconds - float(runner.monitor.clock[0]))
             reason = (
-                "invalid_physics" if failed else
+                "invalid_physics_or_bounds" if physical_failure else
                 "success" if success else
+                "bearing_lost" if float(runner.task[0, LOSS_TIME]) >= cfg.bearing_loss_timeout else
+                "grasp_window_timeout" if float(runner.task[0, LATCH]) < 0.5 else
                 "timeout_without_contact" if "contact" not in events else
                 "timeout_without_opposition" if "opposed_clamp" not in events else
                 "timeout_without_unloading" if "table_unloaded" not in events else

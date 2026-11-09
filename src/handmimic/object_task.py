@@ -10,7 +10,8 @@ from .rewards import physical_grasp_terms
 ANCHOR_P, ANCHOR_Q = slice(0, 3), slice(3, 7)
 TAU, ELAPSED, LATCH, DURATION, BEARING, FINAL_HOLD = 7, 8, 9, 10, 11, 12
 MARKS = slice(13, 25)
-TASK_DIM = 25
+LOSS_TIME = 25
+TASK_DIM = 26
 FEATURE_DIM = st.FEATURE_DIM + TASK_DIM + 7
 GOAL_DIM = 36
 
@@ -47,6 +48,7 @@ def features(state, task, context=None):
             task[..., 3:7],
             task[..., 7:13] / 10,
             task[..., MARKS],
+            task[..., LOSS_TIME:LOSS_TIME + 1],
             height,
             state.new_tensor([1.308, 0.5997, 1.47, 1.47, 1.47, 1.47]).expand(*state.shape[:-1], 6),
         ),
@@ -78,10 +80,10 @@ class BearingEstimator(nn.Module):
 
 def update_task(state, task, bearing, library, ids, dt=0.02):
     duration = bearing * (task[..., DURATION] + dt)
-    latch = task[..., LATCH] + (1 - task[..., LATCH]) * smoothstep((duration - 0.10) / 0.04)
+    # Real rollouts pass a physical certificate; imagination passes differentiable evidence.
+    latch = task[..., LATCH] + (1 - task[..., LATCH]) * bearing
     elapsed = task[..., ELAPSED] + dt
-    schedule = library.grasp_buffer_seconds
-    tau = (elapsed - schedule).clamp_min(0).minimum(
+    tau = (task[..., TAU] + dt * latch).minimum(
         (library.lengths[ids] - 1) * library.dt
     )
     ref_marks = library.landmarks(ids, task)
@@ -97,14 +99,15 @@ def update_task(state, task, bearing, library, ids, dt=0.02):
     old = task[..., MARKS]
     previous = torch.cat((torch.ones_like(old[..., :1]), old[..., :-1]), -1)
     marks = old + (1 - old) * previous * pose * window * bearing[..., None]
-    marks = torch.where(ref_marks["valid"] > 0, marks, torch.ones_like(marks))
+    marks = torch.where(ref_marks["valid"] > 0, marks, torch.zeros_like(marks))
+    progress = marks.sum(-1) / ref_marks["valid"].sum(-1).clamp_min(1)
     goal = library.reference(
         ids, task, offset=(library.lengths[ids] - 1) * library.dt - task[..., TAU]
     )
     distance = (state[..., st.OP] - goal["position"]).norm(dim=-1)
     angle = log(mul(conj(goal["quaternion"]), state[..., st.OQ])).norm(dim=-1)
     end = (
-        smoothstep((marks.mean(-1) - 0.90) / 0.09)
+        smoothstep((progress - 0.90) / 0.09)
         * bearing
         * (1 - smoothstep((distance - 0.01) / 0.01))
         * (1 - smoothstep((angle - 0.10) / 0.16))
@@ -121,6 +124,7 @@ def update_task(state, task, bearing, library, ids, dt=0.02):
             bearing[..., None],
             hold[..., None],
             marks,
+            ((1 - bearing) * latch * (task[..., LOSS_TIME] + dt))[..., None],
         ),
         -1,
     )
@@ -134,15 +138,16 @@ class ObjectRewards:
             library.object_dir / "geometry_v2.npz", library.device
         )
 
-    def reach(self, state, geometry):
+    def reach(self, state, geometry, local=None):
         # Use live FK hand samples and the object SDF; no object-specific pose set.
-        distance = self.geometry.local(state, geometry)["distance"][..., :15]
+        local = self.geometry.local(state, geometry) if local is None else local
+        distance = local["distance"][..., :15]
         weight = torch.softmax(-distance / 0.03, -1)
         distance = (weight * distance).sum(-1)
         return 1 / (1 + distance / 0.08), distance
 
-    def opposition(self, state, geometry):
-        local = self.geometry.local(state, geometry)
+    def opposition(self, state, geometry, local=None):
+        local = self.geometry.local(state, geometry) if local is None else local
         scores = 1 / (1 + (local["distance"] / 0.025).square())
         thumb = scores[..., [0, 5, 10]]
         other = scores[..., [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14]]
@@ -154,41 +159,40 @@ class ObjectRewards:
         opposite = (1 - (tn * on).sum(-1)) * 0.5
         return (tw * thumb).sum(-1) * (ow * other).sum(-1) * opposite
 
-    def affordance_match(self, state, task, ids, geometry):
-        labels = self.library.affordance_at(ids, task[..., ELAPSED])
-        local = self.geometry.local(state, geometry)
+    def affordance_match(self, state, task, ids, geometry, local=None):
+        labels = self.library.affordance_at(ids, self.library.affordance_seconds(task))
+        local = self.geometry.local(state, geometry) if local is None else local
         points = apply(
             conj(state[..., st.OQ])[..., None, :].expand(*local["points"].shape[:-1], 4),
             local["points"] - state[..., None, st.OP],
         )
-        surface = self.library.surface_points.to(state)
-        d2 = (points[..., :, None, :] - surface[..., None, :, :]).square().sum(-1)
-        kernel = torch.exp(-d2 / (2 * 0.025**2))
-        match = (kernel * labels["field"][..., None, :]).amax(-1)
-        fingers = torch.stack(
-            (match[..., :5], match[..., 5:10], match[..., 10:15]), -1
-        ).amax(-1)
-        score = fingers.mean(-1)
+        finger_points = points[..., :15, :].reshape(*points.shape[:-2], 3, 5, 3)
+        d2 = (finger_points - labels["anchor"][..., None, :, :]).square().sum(-1)
+        # Rational distance has a useful approach gradient outside the contact band.
+        kernel = 1 / (1 + d2 / 0.025**2)
+        fingers = kernel.amax(-2)
+        confidence = labels["confidence"]
+        score = (fingers * confidence).sum(-1) / confidence.sum(-1).clamp_min(1e-6)
         valid = labels["valid"]
         return score * valid, valid
 
-    def potential(self, state, task, ids, geometry, info):
-        reach, _ = self.reach(state, geometry)
-        # Initial-object anchor remains fixed for the whole episode.
-        fixed = torch.cat((state[..., :37], task[..., :7], state[..., 44:]), -1)
-        opposition = self.opposition(fixed, geometry)
+    def potential(self, state, task, ids, geometry, info, local=None):
+        local = self.geometry.local(state, geometry) if local is None else local
+        reach, _ = self.reach(state, geometry, local)
+        opposition = self.opposition(state, geometry, local)
         physical = physical_grasp_terms(info)
         bearing = physical_bearing(info)
         support = physical["opposed"] * (
             0.35 * physical["hand_support"] + 0.3 * physical["unload"] + 0.35 * physical["lift"]
         )
-        affordance, affordance_valid = self.affordance_match(state, task, ids, geometry)
+        affordance, affordance_valid = self.affordance_match(state, task, ids, geometry, local)
+        progress = task[..., MARKS].sum(-1) / self.library.landmark_valid[ids].sum(-1).clamp_min(1)
         phi = (
             0.8 * reach
             + 0.7 * (0.6 * opposition + 0.4 * physical["opposed"])
             + support
             + 0.35 * affordance
-            + 1.2 * task[..., MARKS].mean(-1)
+            + 1.2 * progress
             + 0.7 * smoothstep(task[..., FINAL_HOLD] / self.cfg.hold_seconds)
         )
         return phi, dict(
@@ -198,13 +202,14 @@ class ObjectRewards:
             affordance=affordance,
             affordance_valid=affordance_valid,
             support=support,
-            path=task[..., MARKS].mean(-1),
+            path=progress,
             hold=task[..., FINAL_HOLD],
         )
 
-    def cost(self, state, before, action, task, ids, geometry, info):
-        _, distance = self.reach(state, geometry)
-        affordance, affordance_valid = self.affordance_match(state, task, ids, geometry)
+    def cost(self, state, before, action, task, ids, geometry, info, local=None):
+        local = self.geometry.local(state, geometry) if local is None else local
+        _, distance = self.reach(state, geometry, local)
+        affordance, affordance_valid = self.affordance_match(state, task, ids, geometry, local)
         ref = self.library.reference(ids, task)
         pos = (state[..., st.OP] - ref["position"]).square().sum(-1)
         angle = log(mul(conj(ref["quaternion"]), state[..., st.OQ]))
@@ -212,8 +217,7 @@ class ObjectRewards:
         path = pos / (pos + 0.03**2) + 0.25 * rotation
         b = physical_bearing(info)
         elapsed = task[..., ELAPSED]
-        schedule_start = self.library.grasp_buffer_seconds
-        schedule = smoothstep((elapsed - schedule_start + 0.20) / 0.50)
+        schedule = task[..., LATCH]
         contact_stage = smoothstep(
             (elapsed + 0.10) / 0.35
         )
@@ -239,7 +243,7 @@ class ObjectRewards:
             + affordance_cost
             + load_cost
             + 0.18 * schedule * (1 - b)
-            + (0.015 + 0.14 * smoothstep((elapsed - 2) / 2)) * path
+            + (0.015 + 0.14 * schedule) * path
             + 0.05 * task[..., LATCH] * (1 - b)
             + 0.03 * (action - before[..., st.PA]).square().mean(-1)
             + 0.1 * (1 - task[..., LATCH]) * smoothstep(drift / 0.08)
@@ -279,10 +283,11 @@ class ObjectRewards:
         failed=None,
         imagined=False,
     ):
+        local = self.geometry.local(after, geometry)
         old_phi, _ = self.potential(before, task, ids, geometry, previous_info)
-        new_phi, terms = self.potential(after, next_task, ids, geometry, info)
+        new_phi, terms = self.potential(after, next_task, ids, geometry, info, local)
         cost, path, cost_terms = self.cost(
-            after, before, action, next_task, ids, geometry, info
+            after, before, action, next_task, ids, geometry, info, local
         )
         if imagined:
             hs = smoothstep((next_task[..., FINAL_HOLD] - (self.cfg.hold_seconds - 0.04)) / 0.04)
@@ -292,7 +297,7 @@ class ObjectRewards:
                 * smoothstep((0.006 - info["clearance"]) / 0.006)
             )
             hf = 0.1 * drop
-            timeout = next_task[..., ELAPSED] >= self.cfg.episode_seconds
+            timeout = task_timeouts(next_task, self.cfg)
             hf = torch.where(timeout, 1 - hs, hf * (1 - hs))
         else:
             hs = success.to(after.dtype)
@@ -313,8 +318,14 @@ class ObjectRewards:
         return value, alive, terms
 
 
+def task_timeouts(task, cfg):
+    return ((task[..., ELAPSED] >= cfg.episode_seconds)
+            | ((task[..., LATCH] < 0.5) & (task[..., ELAPSED] >= cfg.grasp_timeout))
+            | (task[..., LOSS_TIME] >= cfg.bearing_loss_timeout))
+
+
 class HardTaskMonitor:
-    """Independent fixed-clock evaluator; never reads the learned latch for success."""
+    """Physical bearing starts a fixed-rate clock shared by training and evaluation."""
 
     def __init__(self, n, device, cfg, library, ids, initial):
         self.cfg, self.library, self.ids = cfg, library, ids
@@ -322,14 +333,21 @@ class HardTaskMonitor:
         self.steps = torch.zeros(n, device=device, dtype=torch.long)
         self.longest = torch.zeros_like(self.steps)
         self.hold = torch.zeros_like(self.steps)
-        self.alignment = torch.full(
-            (n,), cfg.grasp_buffer_seconds, device=device, dtype=torch.float32
-        )
+        self.alignment = torch.zeros(n, device=device)
         self.clock = torch.zeros(n, device=device)
         self.next_mark = torch.zeros(n, device=device, dtype=torch.long)
         self.inliers = torch.zeros(n, device=device)
         self.path_samples = torch.zeros(n, device=device)
         self.success = torch.zeros(n, device=device, dtype=torch.bool)
+
+    def snapshot(self, ids):
+        return {"monitor_" + name: value[ids].clone() for name, value in vars(self).items()
+                if torch.is_tensor(value) and name != "ids"}
+
+    def restore(self, saved, ids):
+        for name, value in vars(self).items():
+            if torch.is_tensor(value) and name != "ids":
+                value[ids] = saved["monitor_" + name]
 
     def reset(self, ids, clips, states):
         self.ids[ids] = clips
@@ -345,22 +363,27 @@ class HardTaskMonitor:
             "success",
         ):
             getattr(self, name)[ids] = 0
-        self.alignment[ids] = self.cfg.grasp_buffer_seconds
+        self.alignment[ids] = 0
 
-    def update(self, state, info, elapsed):
+    def update(self, state, info, elapsed, task=None):
         from .starts import bearing_certificate
 
         bearing = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
+        first_bearing = (self.task[:, LATCH] < 0.5) & bearing
+        self.alignment = torch.where(first_bearing, elapsed - self.cfg.dt, self.alignment)
         self.steps = torch.where(bearing, self.steps + 1, 0)
         self.longest = torch.maximum(self.longest, self.steps)
-        raw_clock = elapsed - self.alignment
+        previous_clock = self.task[:, TAU].clone()
+        self.task = (update_task(state, self.task, bearing.to(state.dtype), self.library, self.ids, self.cfg.dt)
+                     if task is None else task.clone())
+        raw_clock = self.task[:, TAU]
         end_time = (self.library.lengths[self.ids] - 1) * self.cfg.dt
         self.clock = raw_clock.clamp_min(0).minimum(end_time)
         self.task[:, TAU] = self.clock
         ref = self.library.reference(self.ids, self.task)
         pe = (state[:, st.OP] - ref["position"]).norm(dim=-1)
         re = log(mul(conj(ref["quaternion"]), state[:, st.OQ])).norm(dim=-1)
-        active = (raw_clock >= 0) & (raw_clock <= end_time)
+        active = (self.task[:, LATCH] > 0.5) & (previous_clock < end_time)
         self.inliers += (active & bearing & (pe <= 0.03) & (re <= torch.pi / 9)).float()
         self.path_samples += active.float()
         landmarks = self.library.landmarks(self.ids, self.task)
@@ -375,7 +398,7 @@ class HardTaskMonitor:
             & (dq < torch.pi / 9)
             & (self.next_mark < count)
             & ((self.clock - landmarks["time"][row, j]).abs() <= 0.5)
-            & (raw_clock >= 0)
+            & (self.task[:, LATCH] > 0.5)
         )
         self.next_mark += hit.long()
         # Denominator includes the full expected path, including unexecuted suffix.

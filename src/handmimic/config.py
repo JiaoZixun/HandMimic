@@ -97,6 +97,8 @@ class Config:
     response_batch_size: int = 32
     response_steps: int = 4
     response_weight: float = 0.2
+    response_fit_every: int = 4
+    gradient_epsilon: float = 0.10
     critic_window: int = 8
     target_critic_tau: float = 0.01
     success_reward: float = 15.0
@@ -166,6 +168,7 @@ class Config:
             or self.response_every < 1
             or self.validation_every < 1
             or self.profiling_every < 1
+            or self.response_fit_every < 1
         ):
             raise ValueError("invalid snapshot or diagnostic interval")
         if self.model_variant not in ("contact_rigid", "joint_mlp"):

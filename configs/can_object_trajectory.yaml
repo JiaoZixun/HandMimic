@@ -1,11 +1,11 @@
 task: object_trajectory
 paths:
-  cache: artifacts/object_reference_002_v2
-  label_cache: artifacts/contact_intent_002_20261106
+  cache: artifacts/object_reference_002_v3
+  affordance_cache: artifacts/mano_object_regions_v1
 object_id: 1
 device: cuda:1
 backend: warp
-num_envs: 2048
+num_envs: 4096
 iterations: 5000
 collect_steps: 8
 wm_updates: 2
@@ -20,7 +20,7 @@ future_frames: 4
 history: 3
 hidden: 512
 gpu_replay: true
-replay_steps: 512
+replay_steps: 256
 gamma: 0.9980019986673331
 gae_lambda: 0.95
 warmup_iterations: 50
@@ -31,7 +31,7 @@ reference_max_speed: 0.5
 reference_max_angular_speed: 3.0
 task_start_clearance: 0.012
 grasp_buffer_seconds: 0.5
-episode_seconds: 12.0
+episode_seconds: 20.0
 certify_steps: 6
 lift_clearance: 0.012
 max_slip: 0.05
@@ -52,3 +52,12 @@ wall_checkpoint_minutes: 10
 eval_trials: 3
 eval_seed: 1729
 run_dir: runs/can_object_trajectory_002_master_chef_can_5k_20261109_v2
+substeps: 4
+grasp_timeout: 5.0
+bearing_loss_timeout: 0.3
+snapshot_start_probability: 0.5
+probe_probability: 0.2
+probe_steps: 6
+response_fit_every: 4
+gradient_every: 50
+gradient_epsilon: 0.1

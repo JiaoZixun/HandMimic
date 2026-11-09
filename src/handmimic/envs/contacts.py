@@ -55,17 +55,24 @@ class ContactReader:
         self.clear()
 
     def clear(self):
-        self.total = torch.zeros_like(self.sub)
-        self.peak = torch.zeros_like(self.sub[..., 0])
-        self.fraction = torch.zeros_like(self.peak)
-        self.opposed = torch.zeros(self.env.n, device=self.env.device)
-        self.hand_table = torch.zeros_like(self.opposed)
-        self.penetration = torch.zeros_like(self.opposed)
+        if not hasattr(self, "total"):
+            self.total = torch.zeros_like(self.sub)
+            self.peak = torch.zeros_like(self.sub[..., 0])
+            self.fraction = torch.zeros_like(self.peak)
+            self.opposed = torch.zeros(self.env.n, device=self.env.device)
+            self.hand_table = torch.zeros_like(self.opposed)
+            self.penetration = torch.zeros_like(self.opposed)
+        for name in ("total", "peak", "fraction", "opposed", "hand_table", "penetration"):
+            getattr(self, name).zero_()
         self.steps = 0
 
     def collect(self):
-        self.sub.zero_()
-        self.extra.zero_()
+        if self.env.backend == "warp":
+            self.out.zero_()
+            self.extra_out.zero_()
+        else:
+            self.sub.zero_()
+            self.extra.zero_()
         if self.env.backend == "native":
             for i, d in enumerate(self.env.datas):
                 for ci, c in enumerate(d.contact[: d.ncon]):
@@ -138,6 +145,16 @@ class ContactReader:
                 ],
                 device=str(self.env.device),
             )
+        if self.env.backend == "warp":
+            wp.launch(_reduce, dim=self.env.n,
+                      inputs=[self.out, self.extra_out, wp.from_torch(self.total),
+                              wp.from_torch(self.peak), wp.from_torch(self.fraction),
+                              wp.from_torch(self.opposed), wp.from_torch(self.hand_table),
+                              wp.from_torch(self.penetration),
+                              float(self.env.model.body_mass[self.env.obj]) * 9.81 * 0.02],
+                      device=str(self.env.device))
+            self.steps += 1
+            return
         self.total += self.sub
         self.peak = torch.maximum(self.peak, self.sub[..., 0])
         loaded = self.sub[..., 0] > float(self.env.model.body_mass[self.env.obj]) * 9.81 * 0.02
@@ -169,6 +186,29 @@ class ContactReader:
                 device=self.env.device,
             ),
         )
+
+
+@wp.kernel
+def _reduce(sub: wp.array3d(dtype=wp.float32), extra: wp.array2d(dtype=wp.float32),
+            total: wp.array3d(dtype=wp.float32), peak: wp.array2d(dtype=wp.float32),
+            fraction: wp.array2d(dtype=wp.float32), opposed: wp.array(dtype=wp.float32),
+            hand_table: wp.array(dtype=wp.float32), penetration: wp.array(dtype=wp.float32),
+            threshold: float):
+    w = wp.tid()
+    other = False
+    for g in range(7):
+        for k in range(10):
+            total[w, g, k] = total[w, g, k] + sub[w, g, k]
+        load = sub[w, g, 0]
+        peak[w, g] = wp.max(peak[w, g], load)
+        if load > threshold:
+            fraction[w, g] = fraction[w, g] + 1.0
+            if g >= 1 and g < 5:
+                other = True
+    if sub[w, 0, 0] > threshold and other:
+        opposed[w] = opposed[w] + 1.0
+    hand_table[w] = hand_table[w] + extra[w, 0]
+    penetration[w] = wp.max(penetration[w], extra[w, 1])
 
 
 @wp.func

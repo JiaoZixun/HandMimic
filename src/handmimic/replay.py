@@ -222,6 +222,7 @@ class BatchedReplay:
         rare = (data["opposed"].amax(0) > 0.1) | (
             data["tasks"][..., self.stage_columns[1]].amax(0) > 0.5
         )
+        rare |= data["failures"].any(0)
         rare |= (data["normal_load"][..., :5].amax((0, 2)) > 0.05 * data["weight"][0]) & (
             data["slip"][..., :5].amax((0, 2)) > 0.05
         )

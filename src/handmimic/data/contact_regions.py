@@ -12,7 +12,7 @@ from .dexycb import YCB, _table_frame, sequences
 from .mano import _ModelUnpickler, _array, decode
 
 
-REGION_VERSION = 1
+REGION_VERSION = 3
 CONTACT_RADIUS = 0.025
 
 
@@ -52,7 +52,7 @@ def _mano_object_track(root, name, mano_model):
     valid_object = np.isfinite(object_pose).all(-1) & (np.linalg.norm(object_pose[:, :4], axis=-1) > 0.9)
     valid_object &= np.linalg.norm(object_pose[:, 4:], axis=-1) > 0.01
     valid_mano = np.isfinite(mano_pose).all(-1) & ~np.all(mano_pose == 0, axis=-1)
-    lo, hi = _longest_valid(valid_object & valid_mano)
+    lo, hi = _longest_valid(valid_object)
 
     extrinsics = yaml.full_load(
         (root / "calibration" / f"extrinsics_{meta['extrinsics']}" / "extrinsics.yml").read_text()
@@ -71,13 +71,16 @@ def _mano_object_track(root, name, mano_model):
         (root / "calibration" / f"mano_{meta['mano_calib'][0]}" / "mano.yml").read_text()
     )
     mano = mano_pose[lo:hi]
-    vertices, _ = decode(
+    observed = valid_mano[lo:hi]
+    vertices = np.full((hi - lo, 778, 3), np.nan, np.float32)
+    decoded, _ = decode(
         mano_model,
         "right",
-        mano[:, :48],
-        mano[:, 48:51],
+        mano[observed, :48],
+        mano[observed, 48:51],
         np.asarray(calibration["betas"], dtype=np.float32),
     )
+    vertices[observed] = decoded
     vertices = vertices @ world_T_camera[:3, :3].T + world_T_camera[:3, 3] - center
     return object_transform, vertices, lo
 
@@ -90,6 +93,8 @@ def _regions(object_transform, mano_vertices, object_points, finger_masks):
     confidence = np.zeros((frames, 5), np.float32)
     minimum_distance = np.full(frames, np.inf, np.float32)
     for frame, transform in enumerate(object_transform):
+        if not np.isfinite(mano_vertices[frame]).all():
+            continue
         local = (mano_vertices[frame] - transform[:3, 3]) @ transform[:3, :3]
         for finger, mask in enumerate(finger_masks):
             points = local[mask]
@@ -140,12 +145,14 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
         raise FileNotFoundError(f"MANO model is required for independent affordance preprocessing: {model_path}")
     masks = _finger_masks(model_path)
     reports = []
+    report_path = destination / "coverage.json"
+    previous = {item["source"]: item for item in json.loads(report_path.read_text())} if report_path.exists() else {}
     for name in selected:
         output = destination / (name.replace("/", "__") + ".npz")
         try:
             with np.load(output, allow_pickle=False) as cached:
-                if int(cached["version"]) == REGION_VERSION:
-                    reports.append(json.loads(str(cached["coverage_json"])))
+                if int(cached["version"]) == REGION_VERSION and name in previous:
+                    reports.append(previous[name])
                     continue
         except (OSError, KeyError, ValueError):
             pass
@@ -176,7 +183,6 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
                 radius=radius,
                 confidence=confidence,
                 source_time=source_time,
-                coverage_json=np.asarray(json.dumps(report, sort_keys=True)),
             )
             reports.append(report)
         except (ValueError, FileNotFoundError) as error:
@@ -184,7 +190,6 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
                 phase: dict(frames=0, valid_frames=0, coverage=0.0)
                 for phase in ("approach", "contact", "operation")
             }))
-    report_path = destination / "coverage.json"
     report_path.write_text(json.dumps(reports, indent=2))
     return dict(
         object_id=cfg.object_id,
