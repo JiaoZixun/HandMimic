@@ -10,9 +10,10 @@ from .config import Config
 
 def main():
     parser = argparse.ArgumentParser(description="Original SuperMimic Inspire tracking")
-    parser.add_argument("command", choices=("audit", "train", "evaluate"))
+    parser.add_argument("command", choices=("audit", "train", "evaluate", "visualize"))
     parser.add_argument("--config", default="configs/origin_supermimic_can_500.yaml")
     parser.add_argument("--checkpoint")
+    parser.add_argument("--evaluation")
     parser.add_argument("--output", default="artifacts/origin_supermimic_audit.json")
     parser.add_argument("--split", choices=("all", "train", "val", "test"), default="all")
     args = parser.parse_args()
@@ -51,6 +52,12 @@ def main():
         from .train import train
 
         print(json.dumps(train(cfg), indent=2))
+    elif args.command == "visualize":
+        if not args.evaluation:
+            parser.error("visualize requires --evaluation")
+        from .visualize import visualize
+
+        print(json.dumps(visualize(cfg, args.evaluation, args.output), indent=2))
     else:
         if not args.checkpoint:
             parser.error("evaluate requires --checkpoint")
