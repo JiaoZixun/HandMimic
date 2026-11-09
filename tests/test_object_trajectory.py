@@ -79,30 +79,23 @@ def test_object_reference_is_continuous_at_keyframes_and_goal_is_differentiable(
     assert grad[:, TAU].abs().min() > 0
 
 
-def test_reference_clock_waits_for_grasp_latch(tmp_path):
+def test_reference_clock_uses_external_grasp_schedule(tmp_path):
     _reference_cache(tmp_path)
     library = ObjectReferenceLibrary(tmp_path, device="cpu", dt=0.02)
-    state = st.initial_state(1)
-    ids = torch.tensor([0])
+    state = st.initial_state(2)
+    ids = torch.tensor([0, 0])
     task = initial_task(state)
 
-    for _ in range(10):
-        task = update_task(state, task, torch.zeros(1), library, ids, dt=0.02)
-    torch.testing.assert_close(task[0, ELAPSED], torch.tensor(0.2), atol=1e-6, rtol=0)
-    assert task[0, TAU].item() == 0
+    for _ in range(25):
+        task = update_task(state, task, torch.zeros(2), library, ids, dt=0.02)
+    torch.testing.assert_close(task[0, ELAPSED], torch.tensor(0.5), atol=1e-6, rtol=0)
+    torch.testing.assert_close(task[0, TAU], torch.tensor(0.0), atol=1e-6, rtol=0)
     assert task[0, LATCH].item() == 0
 
-    for _ in range(30):
-        task = update_task(state, task, torch.zeros(1), library, ids, dt=0.02)
-    assert task[0, TAU].item() == 0
+    for _ in range(5):
+        task = update_task(state, task, torch.zeros(2), library, ids, dt=0.02)
     assert task[0, LATCH].item() == 0
-
-    for _ in range(20):
-        task = update_task(state, task, torch.ones(1), library, ids, dt=0.02)
-    assert task[0, DURATION].item() >= 0.39
-    assert task[0, LATCH].item() > 0.99
-    assert 0.10 < task[0, TAU].item() <= 0.40
-    assert task[0, BEARING].item() == 1
+    torch.testing.assert_close(task[0, TAU], torch.tensor(0.1), atol=1e-6, rtol=0)
 
 
 def test_object_actor_starts_with_open_fingers():
@@ -140,13 +133,16 @@ def test_affordance_aligns_to_source_time_without_robot_approach_poses(tmp_path)
         t_task_start=0.04,
         time_scale=1.0,
     )
-    result = _aligned_labels(raw, reference, np.zeros((64, 3), np.float32), source, 0.02)
+    result = _aligned_labels(
+        raw, reference, np.zeros((64, 3), np.float32), source, 0.02, 0.04
+    )
 
     assert "approach_position" not in result
     assert "approach_quaternion" not in result
-    np.testing.assert_allclose(result["affordance_anchor"][0, :, 0], 0.02, atol=1e-6)
+    np.testing.assert_allclose(result["affordance_anchor"][0, :, 0], 0.0, atol=1e-6)
+    np.testing.assert_allclose(result["affordance_anchor"][2, :, 0], 0.02, atol=1e-6)
     assert result["affordance_valid"].all()
-    assert result["affordance"].shape == (2, 64)
+    assert result["affordance"].shape == (5, 64)
 
 
 def test_missing_contact_intent_cache_disables_only_the_affordance_prior(tmp_path):
@@ -161,14 +157,19 @@ def test_missing_contact_intent_cache_disables_only_the_affordance_prior(tmp_pat
     )
 
     labels = _aligned_labels(
-        raw, reference, np.zeros((64, 3), np.float32), tmp_path / "missing.npz", 0.02
+        raw,
+        reference,
+        np.zeros((64, 3), np.float32),
+        tmp_path / "missing.npz",
+        0.02,
+        0.5,
     )
-    assert labels["affordance"].shape == (2, 64)
+    assert labels["affordance"].shape == (28, 64)
     assert not labels["affordance_valid"].any()
     assert not labels["affordance_confidence"].any()
 
 
-def test_evaluation_clock_starts_from_desktop_time_zero():
+def test_evaluation_clock_uses_same_external_schedule_after_snapshot():
     ids = torch.tensor([0, 1])
     library = SimpleNamespace(grasp_buffer_seconds=0.5)
     cfg = SimpleNamespace(grasp_buffer_seconds=0.5)
@@ -179,9 +180,8 @@ def test_evaluation_clock_starts_from_desktop_time_zero():
         library,
         ids,
         st.initial_state(2),
-        initial_elapsed=torch.tensor([0.1, 0.5]),
     )
-    torch.testing.assert_close(monitor.alignment, torch.tensor([0.4, 0.0]))
+    torch.testing.assert_close(monitor.alignment, torch.tensor([0.5, 0.5]))
 
-    monitor.reset(torch.tensor([0]), torch.tensor([1]), st.initial_state(1), torch.tensor([0.6]))
-    torch.testing.assert_close(monitor.alignment[0], torch.tensor(-0.1))
+    monitor.reset(torch.tensor([0]), torch.tensor([1]), st.initial_state(1))
+    torch.testing.assert_close(monitor.alignment[0], torch.tensor(0.5))

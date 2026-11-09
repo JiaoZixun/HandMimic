@@ -111,7 +111,6 @@ class ObjectRunner:
             library,
             self.ids.clone(),
             self.env.state(),
-            self.task[:, ELAPSED],
         )
         self.episode_time = torch.zeros(n, device=cfg.device)
 
@@ -164,7 +163,6 @@ class ObjectRunner:
                 ids,
                 self.ids[ids],
                 self.env.state()[ids],
-                self.task[ids, ELAPSED],
             )
             self.episode_time[ids] = 0
 
@@ -212,7 +210,7 @@ class ObjectRunner:
             hard = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
             self.certified = torch.where(hard, self.certified + 1, 0)
             # Hard training success is checked independently, never from estimator's soft hold.
-            monitored = self.monitor.update(nxt, info, self.episode_time)
+            monitored = self.monitor.update(nxt, info, self.task[:, ELAPSED])
             success = monitored["success"]
             terminal_failure = failed | self.timeout()
             done = terminal_failure | success

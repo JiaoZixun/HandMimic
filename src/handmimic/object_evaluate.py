@@ -9,7 +9,7 @@ from .data.object_reference import ObjectReferenceLibrary
 from .models import state as st
 from .models.object_policy import ObjectActor
 from .object_runner import ObjectRunner
-from .object_task import BearingEstimator
+from .object_task import BearingEstimator, ELAPSED
 from .rewards import failure
 from .rotations import conj, log, mul
 from .schema import check_object_checkpoint
@@ -62,7 +62,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 physical = bearing_certificate(info, cfg.lift_clearance, cfg.max_slip)
                 consecutive = consecutive + 1 if bool(physical[0]) else 0
                 longest = max(longest, consecutive)
-                measured = runner.monitor.update(nxt, info, runner.episode_time)
+                measured = runner.monitor.update(nxt, info, runner.task[:, ELAPSED])
                 ref = library.reference(runner.ids, runner.monitor.task)
                 pos_error = float((nxt[:, st.OP] - ref["position"]).norm(dim=-1)[0])
                 rot_error = float(

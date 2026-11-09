@@ -81,8 +81,7 @@ def update_task(state, task, bearing, library, ids, dt=0.02):
     latch = task[..., LATCH] + (1 - task[..., LATCH]) * smoothstep((duration - 0.10) / 0.04)
     elapsed = task[..., ELAPSED] + dt
     schedule = library.grasp_buffer_seconds
-    transport_gate = smoothstep((elapsed - schedule) / 0.04) * latch
-    tau = (task[..., TAU] + dt * transport_gate).minimum(
+    tau = (elapsed - schedule).clamp_min(0).minimum(
         (library.lengths[ids] - 1) * library.dt
     )
     ref_marks = library.landmarks(ids, task)
@@ -97,7 +96,7 @@ def update_task(state, task, bearing, library, ids, dt=0.02):
     window = 1 - smoothstep((torch.abs(tau[..., None] - ref_marks["time"]) - 0.25) / 0.25)
     old = task[..., MARKS]
     previous = torch.cat((torch.ones_like(old[..., :1]), old[..., :-1]), -1)
-    marks = old + (1 - old) * previous * pose * window * bearing
+    marks = old + (1 - old) * previous * pose * window * bearing[..., None]
     marks = torch.where(ref_marks["valid"] > 0, marks, torch.ones_like(marks))
     goal = library.reference(
         ids, task, offset=(library.lengths[ids] - 1) * library.dt - task[..., TAU]
@@ -156,7 +155,7 @@ class ObjectRewards:
         return (tw * thumb).sum(-1) * (ow * other).sum(-1) * opposite
 
     def affordance_match(self, state, task, ids, geometry):
-        labels = self.library.affordance_at(ids, task[..., TAU])
+        labels = self.library.affordance_at(ids, task[..., ELAPSED])
         local = self.geometry.local(state, geometry)
         points = apply(
             conj(state[..., st.OQ])[..., None, :].expand(*local["points"].shape[:-1], 4),
@@ -317,23 +316,22 @@ class ObjectRewards:
 class HardTaskMonitor:
     """Independent fixed-clock evaluator; never reads the learned latch for success."""
 
-    def __init__(self, n, device, cfg, library, ids, initial, initial_elapsed=None):
+    def __init__(self, n, device, cfg, library, ids, initial):
         self.cfg, self.library, self.ids = cfg, library, ids
         self.task = initial_task(initial)
         self.steps = torch.zeros(n, device=device, dtype=torch.long)
         self.longest = torch.zeros_like(self.steps)
         self.hold = torch.zeros_like(self.steps)
-        initial_elapsed = (
-            torch.zeros(n, device=device) if initial_elapsed is None else initial_elapsed
+        self.alignment = torch.full(
+            (n,), cfg.grasp_buffer_seconds, device=device, dtype=torch.float32
         )
-        self.alignment = cfg.grasp_buffer_seconds - initial_elapsed
         self.clock = torch.zeros(n, device=device)
         self.next_mark = torch.zeros(n, device=device, dtype=torch.long)
         self.inliers = torch.zeros(n, device=device)
         self.path_samples = torch.zeros(n, device=device)
         self.success = torch.zeros(n, device=device, dtype=torch.bool)
 
-    def reset(self, ids, clips, states, initial_elapsed=None):
+    def reset(self, ids, clips, states):
         self.ids[ids] = clips
         self.task[ids] = initial_task(states)
         for name in (
@@ -347,12 +345,7 @@ class HardTaskMonitor:
             "success",
         ):
             getattr(self, name)[ids] = 0
-        initial_elapsed = (
-            torch.zeros(len(ids), device=ids.device)
-            if initial_elapsed is None
-            else initial_elapsed
-        )
-        self.alignment[ids] = self.cfg.grasp_buffer_seconds - initial_elapsed
+        self.alignment[ids] = self.cfg.grasp_buffer_seconds
 
     def update(self, state, info, elapsed):
         from .starts import bearing_certificate

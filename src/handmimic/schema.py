@@ -8,13 +8,13 @@ ACTION_VERSION = "wrist-increment-stage-conditioned-six-fingers-v3"
 MODEL_VERSION = "joint-hand-contact-com-impulse-v3"
 TASK_VERSION = "event-gated-contact-intent-clock-v3"
 
-OBJECT_REFERENCE_VERSION = 104
+OBJECT_REFERENCE_VERSION = 105
 OBJECT_CHECKPOINT_VERSION = 7
 
 
 def object_metadata():
     return dict(
-        reference="object_reference_v4-optional-affordance-geometry-exploration",
+        reference="object_reference_v5-temporal-affordance-external-clock",
         task="external-clock-potential-reward-v4",
         action="smooth-bounded-inspire-policy-only-v3",
         replay=6,

@@ -117,15 +117,22 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
     )
 
 
-def _aligned_labels(raw, reference, points, label_path, dt):
+def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds=0.5):
     """Align object-local contact-intent labels without importing robot wrist poses."""
     frames = len(reference["reference_time"])
+    intent_time = np.arange(
+        0,
+        float(reference["reference_time"][-1]) + grasp_buffer_seconds + dt * 0.5,
+        dt,
+        dtype=np.float32,
+    )
     if not label_path.exists():
         return dict(
-            affordance=np.zeros((frames, len(points)), np.float32),
-            affordance_valid=np.zeros(frames, np.bool_),
-            affordance_anchor=np.zeros((frames, 5, 3), np.float32),
-            affordance_confidence=np.zeros((frames, 5), np.float32),
+            affordance=np.zeros((len(intent_time), len(points)), np.float32),
+            affordance_valid=np.zeros(len(intent_time), np.bool_),
+            affordance_anchor=np.zeros((len(intent_time), 5, 3), np.float32),
+            affordance_confidence=np.zeros((len(intent_time), 5), np.float32),
+            affordance_time=intent_time,
             label_source="",
             label_sha256="",
         )
@@ -146,7 +153,9 @@ def _aligned_labels(raw, reference, points, label_path, dt):
             raise ValueError(f"HOI contact-intent object/dt mismatch: {label_path}")
         label_dt = float(labels["dt"])
         label_start = int(labels["source_start"])
-        source_time = reference["t_task_start"] + reference["reference_time"] / reference["time_scale"]
+        source_time = reference["t_task_start"] + (
+            intent_time - grasp_buffer_seconds
+        ) / reference["time_scale"]
         source_frame = np.interp(source_time, raw["source_time"], raw["source_frame"])
         label_index = (source_frame - label_start) / (30.0 * label_dt)
         anchor_values = np.asarray(labels["intent_anchor"], np.float32)
@@ -174,6 +183,7 @@ def _aligned_labels(raw, reference, points, label_path, dt):
             affordance_valid=affordance_valid,
             affordance_anchor=anchor.astype(np.float32),
             affordance_confidence=confidence.astype(np.float32),
+            affordance_time=intent_time,
             label_source=str(labels["source"]),
             label_sha256=hashlib.sha256(label_path.read_bytes()).hexdigest(),
         )
@@ -217,7 +227,20 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
         dest = root / split / (name.replace("/", "__") + ".npz")
         if dest.exists():
             with np.load(dest) as d:
-                if int(d["version"]) == OBJECT_REFERENCE_VERSION:
+                expected_affordance_frames = len(
+                    np.arange(
+                        0,
+                        float(d["reference_time"][-1])
+                        + cfg.grasp_buffer_seconds
+                        + cfg.dt * 0.5,
+                        cfg.dt,
+                        dtype=np.float32,
+                    )
+                )
+                if (
+                    int(d["version"]) == OBJECT_REFERENCE_VERSION
+                    and len(d["affordance"]) == expected_affordance_frames
+                ):
                     reports.append(dict(source=name, path=str(dest), reused=True))
                     continue
         try:
@@ -245,6 +268,7 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                     np.load(objdir / "points.npy"),
                     legacy_path,
                     cfg.dt,
+                    cfg.grasp_buffer_seconds,
                 )
             )
             identity = hashlib.sha256((name + str(raw["source_start"])).encode()).hexdigest()
@@ -367,14 +391,15 @@ class ObjectReferenceLibrary:
         self.lengths = torch.tensor([len(c["time"]) for c in self.clips], device=device)
         self.dt = dt
         maximum = int(self.lengths.max())
+        affordance_maximum = max(len(c["affordance"]) for c in self.clips)
 
-        def padded(name):
+        def padded(name, width=maximum):
             return torch.stack(
                 [
                     torch.cat(
                         (
                             c[name],
-                            c[name][-1:].expand(maximum - len(c[name]), *c[name].shape[1:]),
+                            c[name][-1:].expand(width - len(c[name]), *c[name].shape[1:]),
                         )
                     )
                     for c in self.clips
@@ -382,10 +407,13 @@ class ObjectReferenceLibrary:
             )
 
         self.positions, self.quaternions = padded("position"), padded("quaternion")
-        self.affordances = padded("affordance")
-        self.affordance_anchors = padded("affordance_anchor")
-        self.affordance_confidence = padded("affordance_confidence")
-        self.affordance_valid = padded("affordance_valid")
+        self.affordance_lengths = torch.tensor(
+            [len(c["affordance"]) for c in self.clips], device=device
+        )
+        self.affordances = padded("affordance", affordance_maximum)
+        self.affordance_anchors = padded("affordance_anchor", affordance_maximum)
+        self.affordance_confidence = padded("affordance_confidence", affordance_maximum)
+        self.affordance_valid = padded("affordance_valid", affordance_maximum)
         def tangents(data):
             value = torch.zeros_like(data)
             value[:, 1:-1] = (data[:, 2:] - data[:, :-2]) * 0.5
@@ -477,7 +505,7 @@ class ObjectReferenceLibrary:
         )
 
     def affordance_at(self, ids, seconds):
-        lengths = self.lengths[ids]
+        lengths = self.affordance_lengths[ids]
         time = seconds.clamp_min(0).minimum((lengths - 1) * self.dt)
         index = (time / self.dt).floor().long().minimum((lengths - 2).clamp_min(0))
         nxt = (index + 1).minimum(lengths - 1)
@@ -517,7 +545,7 @@ class ObjectReferenceLibrary:
         rel_linear = apply(qi, ref["linear_velocity"])
         rel_angular = apply(qi, ref["angular_velocity"])
         affordance = self.affordance_at(
-            ids[:, None].expand(-1, len(future)), task[:, None, 7] + offsets
+            ids[:, None].expand(-1, len(future)), task[:, None, 8] + offsets
         )
         anchor_world = ref["position"][..., None, :] + apply(
             ref["quaternion"][..., None, :].expand(-1, -1, 5, -1), affordance["anchor"]
