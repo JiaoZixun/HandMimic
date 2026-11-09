@@ -131,7 +131,7 @@ class ObjectRewards:
         self.cfg, self.library = cfg, library
         self.geometry = InteractionGeometry()
         self.geometry.configure_sdf(
-            library.cache_root / "objects/1/geometry_v2.npz", library.device
+            library.object_dir / "geometry_v2.npz", library.device
         )
 
     def reach(self, state, geometry):

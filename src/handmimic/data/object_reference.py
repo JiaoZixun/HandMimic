@@ -58,8 +58,8 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
     keep = local_time >= 0
     local_time = local_time[keep]
     poses = transforms[keep].copy()
-    if len(poses) < 8:
-        raise ValueError("less than eight object frames after lift anchor")
+    if len(poses) < 2:
+        raise ValueError("less than two object frames after lift anchor")
     quats = Rotation.from_matrix(poses[:, :3, :3]).as_quat()
     raw_velocity = np.gradient(poses[:, :3, 3], local_time, axis=0)
     spline = CubicHermiteSpline(local_time, poses[:, :3, 3], raw_velocity, axis=0)
@@ -69,7 +69,7 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
     w_peak = np.linalg.norm(rot_spline(probe_t, 1), axis=-1).max()
     time_scale = max(scale, v_peak / max_linear, w_peak / max_angular)
     horizon = float(local_time[-1] * time_scale)
-    times = np.arange(0, horizon + dt * 0.5, dt)
+    times = np.arange(0, np.ceil(horizon / dt) + 1, dtype=np.float64) * dt
     source_t = np.minimum(times / time_scale, local_time[-1])
     positions = spline(source_t)
     # Cubic Hermite endpoint tangent is forced to zero for a quiet terminal hold.
@@ -105,7 +105,6 @@ def _smooth_reference(raw, vertices, dt, clearance, scale, max_linear, max_angul
         t_task_start=float(raw["source_time"][task_start]),
         task_start_index=task_start,
         valid=np.ones(len(times), np.bool_),
-        symmetry=np.asarray([0, 0, 1, 0], np.float32),
         landmarks=landmarks,
         time_scale=float(time_scale),
         source_linear_speed_peak=float(v_peak / time_scale),
@@ -149,7 +148,7 @@ def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds
         missing = [name for name in required if name not in labels]
         if missing:
             raise ValueError(f"HOI contact-intent cache is missing {missing}: {label_path}")
-        if int(labels["object_id"]) != 1 or abs(float(labels["dt"]) - dt) > 1e-7:
+        if int(labels["object_id"]) != raw.get("object_id", 1) or abs(float(labels["dt"]) - dt) > 1e-7:
             raise ValueError(f"HOI contact-intent object/dt mismatch: {label_path}")
         label_dt = float(labels["dt"])
         label_start = int(labels["source_start"])
@@ -194,25 +193,28 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
     dataset = Path(cfg.paths.dataset)
     root = Path(cfg.paths.cache).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    selected = list(names or list(sequences(dataset, split, 1))[:limit])
+    object_id = cfg.object_id
+    selected = list(names or list(sequences(dataset, split, object_id))[:limit])
     if not selected:
-        raise ValueError(f"no object_id=1 sequences in {split}")
+        raise ValueError(f"no object_id={object_id} sequences in {split}")
     list_path = root / "split_manifest.json"
     if list_path.exists():
         frozen = json.loads(list_path.read_text())
+        if frozen["object_id"] != object_id:
+            raise ValueError("cache object differs from configuration; use a separate cache")
         for key, values in frozen["splits"].items():
             if key == split and values != selected:
                 raise ValueError("source sequence split is frozen; make a new cache for changes")
     else:
-        frozen_splits = {key: list(sequences(dataset, key, 1)) for key in ("train", "val", "test")}
+        frozen_splits = {key: list(sequences(dataset, key, object_id)) for key in ("train", "val", "test")}
         list_path.write_text(
-            json.dumps(dict(version=1, object_id=1, splits=frozen_splits), indent=2)
+            json.dumps(dict(version=1, object_id=object_id, splits=frozen_splits), indent=2)
         )
-    objdir = root / "objects" / "1"
+    objdir = root / "objects" / str(object_id)
     objdir.mkdir(parents=True, exist_ok=True)
-    mesh_path = dataset / "models" / YCB[0] / "textured_simple.obj"
+    mesh_path = dataset / "models" / YCB[object_id - 1] / "textured_simple.obj"
     mesh = trimesh.load(mesh_path, force="mesh", process=False)
-    asset_dir = Path(cfg.paths.object_assets) / "1"
+    asset_dir = Path(cfg.paths.object_assets) / str(object_id)
     hulls = sorted(asset_dir.glob("hull_*.obj"))
     if not hulls:
         raise FileNotFoundError(f"predecomposed collision hulls required: {asset_dir}")
@@ -245,7 +247,7 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                     continue
         try:
             raw = load_object_trajectory(dataset, name)
-            if raw["object_id"] != 1:
+            if raw["object_id"] != object_id:
                 raise ValueError(f"object id mismatch: {raw['object_id']}")
             data = _smooth_reference(
                 raw,
@@ -274,7 +276,7 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
             identity = hashlib.sha256((name + str(raw["source_start"])).encode()).hexdigest()
             data.update(
                 version=OBJECT_REFERENCE_VERSION,
-                object_id=np.int32(1),
+                object_id=np.int32(object_id),
                 clip_id=identity,
                 source_id=name,
                 split=split,
@@ -328,15 +330,17 @@ class ObjectReferenceLibrary:
         device="cpu",
         dt=0.02,
         grasp_buffer_seconds=0.5,
+        object_id=1,
     ):
         self.device = torch.device(device)
+        self.object_id = object_id
         self.grasp_buffer_seconds = float(grasp_buffer_seconds)
         self.clips, self.paths = [], []
         for path in sorted((Path(cache) / split).glob("*.npz")):
             with np.load(path, allow_pickle=False) as source:
                 if (
                     int(source["version"]) != OBJECT_REFERENCE_VERSION
-                    or int(source["object_id"]) != 1
+                    or int(source["object_id"]) != object_id
                 ):
                     continue
                 if abs(float(source["dt"]) - dt) > 1e-7:
@@ -363,7 +367,7 @@ class ObjectReferenceLibrary:
                             source["landmarks"], device=device, dtype=torch.float32
                         ),
                         "source_id": str(source["source_id"]),
-                        "object_id": 1,
+                        "object_id": object_id,
                         "affordance": torch.as_tensor(
                             source["affordance"] if "affordance" in source else np.zeros((len(p), 64), np.float32),
                             device=device,
@@ -430,7 +434,8 @@ class ObjectReferenceLibrary:
             self.landmark_frames[i, len(frames) :] = frames[-1]
             self.landmark_valid[i, : len(frames)] = 1
         self.max_time = max(float(c["time"][-1]) for c in self.clips)
-        obj = Path(cache) / "objects" / "1"
+        obj = Path(cache) / "objects" / str(object_id)
+        self.object_dir = obj
         self.geometry = torch.as_tensor(
             np.concatenate((np.load(obj / "points.npy"), np.load(obj / "normals.npy")), -1).reshape(
                 -1

@@ -102,8 +102,10 @@ class Config:
         if self.clock_evidence not in ("observable", "physics_diagnostic"):
             raise ValueError("unknown clock evidence source")
         if self.task == "object_trajectory":
-            if self.object_id != 1 or self.model_variant != "contact_rigid":
-                raise ValueError("object trajectory prototype requires object_id=1/contact_rigid")
+            if self.object_id is None or not 1 <= self.object_id <= 21:
+                raise ValueError("object trajectory requires one YCB object_id in [1, 21]")
+            if self.model_variant != "contact_rigid":
+                raise ValueError("object trajectory requires contact_rigid")
             if self.future_frames != 4:
                 raise ValueError("object trajectory uses current + 0.10/0.20/0.40 s goals")
             if self.episode_seconds <= self.hold_seconds or self.reference_time_scale < 1:

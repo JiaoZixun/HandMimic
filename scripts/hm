@@ -2,10 +2,10 @@
 set -euo pipefail
 TASK_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TASK_PYTHON="${HANDMIMIC_PYTHON:-/data1/jiaozx/DexEffect/.venv/bin/python}"
-# Physical GPU 1 is the only visible GPU. MuJoCo-Warp may initialize its first
-# visible device even when another CUDA ordinal is requested.
-export CUDA_VISIBLE_DEVICES=1
-export HANDMIMIC_PHYSICAL_GPU=1
+# Isolate one physical GPU before importing CUDA. Default to the repository GPU;
+# an explicit session override can select another physical device.
+export HANDMIMIC_PHYSICAL_GPU="${HANDMIMIC_PHYSICAL_GPU:-1}"
+export CUDA_VISIBLE_DEVICES="$HANDMIMIC_PHYSICAL_GPU"
 export PYTHONPATH="$TASK_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 cd "$TASK_ROOT"
 exec "$TASK_PYTHON" -m handmimic.cli "$@"

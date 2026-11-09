@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -72,6 +73,7 @@ class ObjectTrajectoryTrainer:
             cfg.device,
             cfg.dt,
             cfg.grasp_buffer_seconds,
+            cfg.object_id,
         )
         latest_finish = (
             cfg.grasp_buffer_seconds
@@ -91,7 +93,7 @@ class ObjectTrajectoryTrainer:
             smooth_actions=True,
         ).to(cfg.device)
         self.wm.interaction.configure_sdf(
-            self.lib.cache_root / "objects/1/geometry_v2.npz", cfg.device
+            self.lib.object_dir / "geometry_v2.npz", cfg.device
         )
         if cfg.compile_world_model:
             self.wm.enable_compile(cfg.compile_mode)
@@ -143,7 +145,7 @@ class ObjectTrajectoryTrainer:
         (self.run / "data_manifest.json").write_text(
             json.dumps(
                 dict(
-                    object_id=1,
+                    object_id=self.lib.object_id,
                     training_clips=[
                         dict(
                             source_id=clip["source_id"],
@@ -156,7 +158,7 @@ class ObjectTrajectoryTrainer:
                     ],
                     validation_cache=str(Path(cfg.paths.cache) / "val"),
                     test_cache=str(Path(cfg.paths.cache) / "test"),
-                    physical_gpu=1 if self.device.type == "cuda" else None,
+                    physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU") if self.device.type == "cuda" else None,
                 ),
                 indent=2,
             )
@@ -237,7 +239,7 @@ class ObjectTrajectoryTrainer:
         n = min(self.cfg.response_batch_size, r.n)
         if self.response_env is None:
             self.response_env = HandObjectEnv(
-                Path(self.cfg.paths.cache) / "objects/1/scene.xml",
+                self.lib.object_dir / "scene.xml",
                 n,
                 self.cfg.backend,
                 self.cfg.device,

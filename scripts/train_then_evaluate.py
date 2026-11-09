@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--config", default="configs/formal.yaml")
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--minutes", type=float, default=180)
+    parser.add_argument("--physical-gpu", type=int, default=int(os.getenv("HANDMIMIC_PHYSICAL_GPU", "1")))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     run = Path(args.run_dir).resolve()
@@ -64,7 +65,7 @@ def main():
         phase="initializing",
         created_at_utc=now(),
         pipeline_pid=os.getpid(),
-        gpu=1,
+        gpu=args.physical_gpu,
         minutes=args.minutes,
         num_envs=cfg.num_envs,
         source_root=str(root),
@@ -82,10 +83,10 @@ def main():
     env = dict(
         os.environ,
         PYTHONPATH=str(root / "src"),
-        CUDA_VISIBLE_DEVICES="1",
-        HANDMIMIC_PHYSICAL_GPU="1",
+        CUDA_VISIBLE_DEVICES=str(args.physical_gpu),
+        HANDMIMIC_PHYSICAL_GPU=str(args.physical_gpu),
         MUJOCO_GL="egl",
-        MUJOCO_EGL_DEVICE_ID="1",
+        MUJOCO_EGL_DEVICE_ID=str(args.physical_gpu),
         PYOPENGL_PLATFORM="egl",
         PYTHONUNBUFFERED="1",
         OMP_NUM_THREADS="4",
@@ -168,7 +169,7 @@ def main():
         lines = [
             "# Formal training evaluation",
             "",
-            f"Training budget: {args.minutes:g} minutes. GPU 1. Environments: {cfg.num_envs}.",
+            f"Training: {training_result['completed_iterations']} / {cfg.iterations} iterations. Wall limit: {args.minutes:g} minutes (0 means no limit). GPU {args.physical_gpu}. Environments: {cfg.num_envs}.",
             "",
             "| Split | Evaluated / available | First contact | Opposed load | Table unload | Bearing 0.12 s | Grasp 2 s | Full transport |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -183,7 +184,9 @@ def main():
             "Train evaluation limit is 100 unique clips; all available clips are used when fewer exist.",
             "Videos, when available: train_triptych.mp4 and test_triptych.mp4. Fixed first clips, no selection by outcome.",
             "Success requires simultaneous loaded opposition, hand support, table unloading, clearance, low slip and actual continuous hold time. Carry-snapshot diagnostics do not count toward tabletop task success.",
-            "Physics: physics_train.json and physics_test.json compare contact-conditioned model errors against frozen-object, constant-velocity and initial-WM baselines on identical fresh simulator transitions.",
+            ("Physics reports expose the trainer's last replay validation and held-out source-clip intervention groups; they are not new dynamics rollouts on each named evaluation split."
+             if cfg.task == "object_trajectory" else
+             "Physics reports compare contact-conditioned model errors against frozen-object, constant-velocity and initial-WM baselines on fresh simulator transitions."),
         ]
         (run / "EVALUATION.md").write_text("\n".join(lines) + "\n")
         update(phase="complete", completed_at_utc=now())

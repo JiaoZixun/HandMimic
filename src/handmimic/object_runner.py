@@ -44,7 +44,7 @@ def empty_info(state, context, dt):
 def reset_banks(cfg, library):
     """Build stable desktop starts; robot wrist states never come from retargeted data."""
     env = HandObjectEnv(
-        Path(cfg.paths.cache) / "objects/1/scene.xml",
+        library.object_dir / "scene.xml",
         dt=cfg.dt,
         substeps=cfg.substeps,
         smooth_actions=True,
@@ -83,7 +83,7 @@ class ObjectRunner:
     def __init__(self, cfg, library, n):
         self.cfg, self.lib, self.n = cfg, library, n
         self.env = HandObjectEnv(
-            Path(cfg.paths.cache) / "objects/1/scene.xml",
+            library.object_dir / "scene.xml",
             n,
             cfg.backend,
             cfg.device,
@@ -134,6 +134,8 @@ class ObjectRunner:
             states[:, st.OQ] = mul(rot, states[:, st.OQ])
             states[:, st.WP] = apply(rot, states[:, st.WP]) + shift
             states[:, st.WQ] = mul(rot, states[:, st.WQ])
+            states[:, st.TP] = apply(rot, states[:, st.TP]) + shift
+            states[:, st.TQ] = mul(rot, states[:, st.TQ])
         self.env.reset(states, ids)
         self.ids[ids] = clips
         current = self.env.state()[ids]

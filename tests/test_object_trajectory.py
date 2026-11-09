@@ -4,7 +4,8 @@ import numpy as np
 import torch
 from types import SimpleNamespace
 
-from handmimic.data.object_reference import ObjectReferenceLibrary, _aligned_labels
+from handmimic.data.object_reference import ObjectReferenceLibrary, _aligned_labels, _smooth_reference
+from handmimic.config import Config
 from handmimic.models import state as st
 from handmimic.models.object_policy import ObjectActor
 from handmimic.object_task import (
@@ -21,8 +22,8 @@ from handmimic.object_task import (
 from handmimic.schema import OBJECT_REFERENCE_VERSION
 
 
-def _reference_cache(root, count=20, dt=0.02):
-    object_dir = root / "objects" / "1"
+def _reference_cache(root, count=20, dt=0.02, object_id=1):
+    object_dir = root / "objects" / str(object_id)
     train_dir = root / "train"
     object_dir.mkdir(parents=True)
     train_dir.mkdir()
@@ -39,7 +40,7 @@ def _reference_cache(root, count=20, dt=0.02):
     np.savez_compressed(
         train_dir / "clip.npz",
         version=np.int32(OBJECT_REFERENCE_VERSION),
-        object_id=np.int32(1),
+        object_id=np.int32(object_id),
         dt=np.float32(dt),
         rest_transform=np.eye(4, dtype=np.float32),
         reference_time=time,
@@ -108,6 +109,39 @@ def test_object_actor_starts_with_open_fingers():
 
     assert torch.equal(action[:, :6], torch.zeros(2, 6))
     assert (action[:, 6:] < -0.94).all()
+
+
+def test_reference_uses_configured_object_geometry_and_labels(tmp_path):
+    _reference_cache(tmp_path, object_id=7)
+    Config(task="object_trajectory", object_id=7, future_frames=4).validate()
+    library = ObjectReferenceLibrary(tmp_path, object_id=7)
+    assert library.object_id == 7
+    assert library.object_dir == tmp_path / "objects" / "7"
+    assert library.clips[0]["object_id"] == 7
+    labels = tmp_path / "labels.npz"
+    np.savez_compressed(
+        labels, object_id=7, dt=0.02, source_start=0, source="synthetic",
+        intent_anchor=np.zeros((3, 5, 3), np.float32),
+        intent_confidence=np.ones((3, 5), np.float32),
+    )
+    aligned = _aligned_labels(
+        dict(object_id=7, source_frame=np.arange(3), source_time=np.arange(3) / 30),
+        dict(reference_time=np.array([0, 0.04]), t_task_start=0, time_scale=1),
+        np.zeros((64, 3)), labels, 0.02, 0,
+    )
+    assert aligned["affordance_valid"].all()
+
+
+def test_short_lift_tail_keeps_complete_observed_object_motion():
+    transforms = np.tile(np.eye(4), (12, 1, 1))
+    transforms[6:, 2, 3] = np.arange(1, 7) * 0.01
+    raw = dict(raw_T_obj=transforms, source_time=np.arange(12) / 30)
+    reference = _smooth_reference(
+        raw, np.zeros((1, 3)), 0.02, 0.012, 1, 0.5, 3,
+    )
+    assert reference["task_start_index"] == 9
+    np.testing.assert_allclose(reference["reference_position"][-1], [0, 0, 0.06], atol=1e-6)
+    assert np.isfinite(reference["reference_quaternion"]).all()
 
 
 def test_affordance_aligns_to_source_time_without_robot_approach_poses(tmp_path):

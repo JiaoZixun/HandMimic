@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import json
+import hashlib
+import os
+import subprocess
 import numpy as np
 import torch
 
@@ -17,7 +20,7 @@ from .starts import bearing_certificate
 
 
 @torch.no_grad()
-def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=None):
+def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=None, estimator=None):
     if actor is None:
         saved = torch.load(checkpoint, map_location=cfg.device, weights_only=False)
         check_object_checkpoint(saved)
@@ -25,9 +28,9 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         actor.load_state_dict(saved["actor"])
         estimator = BearingEstimator().to(cfg.device)
         estimator.load_state_dict(saved["estimator"])
-    else:
-        estimator = BearingEstimator().to(cfg.device)
-        estimator.eval()
+    elif estimator is None:
+        raise ValueError("evaluating an in-memory actor also requires its trained bearing estimator")
+    estimator.eval()
 
     library = ObjectReferenceLibrary(
         cfg.paths.cache,
@@ -35,19 +38,24 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         cfg.device,
         cfg.dt,
         cfg.grasp_buffer_seconds,
+        cfg.object_id,
     )
+    was_training = actor.training
     actor.eval()
     runner = ObjectRunner(cfg, library, 1)
     clips = min(len(library.clips), limit) if limit is not None else len(library.clips)
     reports = []
     try:
-        for clip_id in range(clips):
+        for trial_index in range(clips * cfg.eval_trials):
+            clip_id, trial = divmod(trial_index, cfg.eval_trials)
+            seed = cfg.eval_seed + trial_index
             ids = torch.zeros(1, dtype=torch.long, device=cfg.device)
             clip = torch.tensor([clip_id], dtype=torch.long, device=cfg.device)
-            runner.reset(ids, clip_ids=clip, home_only=True)
+            runner.reset(ids, clip_ids=clip, home_only=True, seed=seed)
             initial = runner.env.state()[0].cpu().numpy().copy()
             trace, memories, positions, angles = [], [], [], []
             events = {}
+            physical_trace, saturation = [], []
             consecutive = longest = 0
             failed = False
             steps = int(cfg.episode_seconds / cfg.dt)
@@ -56,6 +64,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 state = runner.env.state()
                 goals = library.goals(state, runner.ids, runner.task)
                 action = actor(runner.history, goals, runner.geometry)
+                saturation.append((action[0, 6:].abs() > 0.95).float().cpu().numpy())
                 nxt, info = runner.env.step(action)
                 info["dt"] = cfg.dt
                 runner.advance(state, nxt, info, estimator)
@@ -72,11 +81,26 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 angles.append(rot_error)
                 trace.append(nxt[0].cpu().numpy())
                 memories.append(runner.task[0].cpu().numpy())
+                physical_trace.append({
+                    name: info[name][0].cpu().numpy()
+                    for name in ("normal_load", "impulse", "angular_impulse", "slip", "clearance", "opposed", "contacts", "valid")
+                })
+                simultaneous = float(info["opposed"][0]) > 0.5
+                weight = float(info["weight"][0])
+                unloaded = (
+                    simultaneous
+                    and float(info["impulse"][0, 6, 2]) < 0.15 * weight * cfg.dt
+                    and float(info["impulse"][0, :6, 2].sum()) > 0.45 * weight * cfg.dt
+                )
+                moved = float((nxt[0, st.OP] - runner.monitor.task[0, :3]).norm()) > 0.01
                 for name, hit in (
                     ("contact", bool((info["contacts"][0, :6] > 0).any())),
-                    ("opposed", float(info["opposed"][0]) > 0.5),
+                    ("opposed_clamp", simultaneous),
+                    ("table_unloaded", unloaded),
                     ("bearing", bool(physical[0])),
-                    ("transport", float(runner.monitor.clock[0]) > 0),
+                    ("certified_012s", consecutive >= cfg.certify_steps),
+                    ("reference_motion_start", float(runner.monitor.clock[0]) > 0),
+                    ("transport", bool(physical[0]) and moved and pos_error < 0.03),
                 ):
                     if hit:
                         events.setdefault(name, (index + 1) * cfg.dt)
@@ -85,44 +109,72 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     break
 
             success = bool(runner.monitor.success[0])
+            trajectory_seconds = float((library.lengths[clip_id] - 1) * cfg.dt)
+            unexecuted = max(0.0, trajectory_seconds - float(runner.monitor.clock[0]))
+            reason = (
+                "invalid_physics" if failed else
+                "success" if success else
+                "timeout_without_contact" if "contact" not in events else
+                "timeout_without_opposition" if "opposed_clamp" not in events else
+                "timeout_without_unloading" if "table_unloaded" not in events else
+                "timeout_without_012s_bearing" if "certified_012s" not in events else
+                "lost_bearing_or_transport"
+            )
             reports.append(
                 dict(
                     source_id=library.clips[clip_id]["source_id"],
                     clip=library.paths[clip_id],
-                    object_id=1,
+                    object_id=library.object_id,
+                    trial=trial,
+                    seed=seed,
+                    rollout_file=f"rollout_{trial_index:04d}.npz",
                     start_source="static_tabletop_open_hand",
                     failed=failed,
                     success=success,
                     grasp_2s_success=longest * cfg.dt >= cfg.hold_seconds,
                     transport_success=success,
                     longest_bearing_seconds=longest * cfg.dt,
+                    terminal_goal_hold_seconds=float(runner.monitor.hold[0]) * cfg.dt,
                     executed_steps=len(trace),
                     executed_seconds=len(trace) * cfg.dt,
+                    reference_duration_seconds=trajectory_seconds,
+                    unexecuted_reference_seconds=unexecuted,
+                    path_inlier_fraction=float(measured["path_inlier_fraction"][0]),
+                    path_landmark_coverage=float(measured["path_coverage"][0]),
                     object_position_rmse_m=float(np.sqrt(np.mean(np.square(positions)))),
                     object_rotation_rmse_rad=float(np.sqrt(np.mean(np.square(angles)))),
                     events=events,
-                    failure_reason="invalid_physics" if failed else ("success" if success else "timeout"),
+                    finger_action_saturation=np.mean(saturation, axis=0).tolist(),
+                    opposed_contact_fraction=float(np.mean([item["opposed"] > 0.5 for item in physical_trace])),
+                    failure_reason=reason,
                 )
             )
             if output:
                 out = Path(output)
                 out.mkdir(parents=True, exist_ok=True)
                 np.savez_compressed(
-                    out / f"rollout_{clip_id:04d}.npz",
+                    out / f"rollout_{trial_index:04d}.npz",
                     states=np.asarray(trace),
                     initial_state=initial,
                     tasks=np.asarray(memories),
                     source_id=np.asarray(library.clips[clip_id]["source_id"]),
+                    trial=np.asarray(trial),
+                    seed=np.asarray(seed),
+                    **{name: np.stack([item[name] for item in physical_trace]) for name in physical_trace[0]},
                 )
     finally:
         runner.env.close()
+        actor.train(was_training)
 
     success_rate = float(np.mean([item["success"] for item in reports])) if reports else 0.0
     return dict(
         split=split,
-        object_id=1,
+        object_id=library.object_id,
+        eval_trials=cfg.eval_trials,
+        eval_seed=cfg.eval_seed,
         requested_limit=limit,
-        evaluated_clips=len(reports),
+        evaluated_clips=clips,
+        evaluated_episodes=len(reports),
         available_clips=len(library.clips),
         success_rate=success_rate,
         grasp_2s_success_rate=(
@@ -130,6 +182,17 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         ),
         transport_success_rate=success_rate,
         failure_rate=float(np.mean([item["failed"] for item in reports])) if reports else 0.0,
+        first_contact_rate=float(np.mean(["contact" in item["events"] for item in reports])) if reports else 0.0,
+        opposed_load_rate=float(np.mean(["opposed_clamp" in item["events"] for item in reports])) if reports else 0.0,
+        table_unload_rate=float(np.mean(["table_unloaded" in item["events"] for item in reports])) if reports else 0.0,
+        bearing_012s_rate=float(np.mean(["certified_012s" in item["events"] for item in reports])) if reports else 0.0,
+        provenance=dict(
+            checkpoint=str(checkpoint) if checkpoint else None,
+            checkpoint_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None,
+            git_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+            physical_gpu=os.getenv("HANDMIMIC_PHYSICAL_GPU"),
+            evaluator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        ),
         clips=reports,
     )
 

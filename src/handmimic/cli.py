@@ -83,7 +83,7 @@ def main():
     cfg = Config.load(a.config, **{k: getattr(a, k, None) for k in keys})
 
     def isolate_device(config):
-        if os.getenv("HANDMIMIC_PHYSICAL_GPU") == "1" and config.device.startswith("cuda"):
+        if os.getenv("HANDMIMIC_PHYSICAL_GPU") is not None and config.device.startswith("cuda"):
             # Configuration uses physical ordinals; CUDA uses logical 0 after isolation.
             config.device = "cuda:0"
 
