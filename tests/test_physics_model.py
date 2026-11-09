@@ -67,6 +67,24 @@ def test_fk_palm_calibration_and_control_memory(scene):
     env.close()
 
 
+@pytest.mark.parametrize("backend", ["native", "warp"])
+def test_physics_replay_accepts_absolute_retarget_targets(scene, backend):
+    if backend == "warp" and not torch.cuda.is_available():
+        pytest.skip("CUDA needed for Warp absolute-target replay")
+    device = "cuda:0" if backend == "warp" else "cpu"
+    env = HandObjectEnv(scene, substeps=4, backend=backend, device=device)
+    before = tabletop(env)
+    target = torch.cat(
+        (before[:, st.WP] + before.new_tensor([[0.01, 0, 0]]),
+         before[:, st.WQ], before[:, st.Q][:, st.DRIVES.to(device)]),
+        -1,
+    )
+    after, info = env.step(torch.zeros(1, 12, device=device), targets=target)
+    torch.testing.assert_close(info["targets"], target)
+    assert after[0, st.WP][0] > before[0, st.WP][0]
+    env.close()
+
+
 @pytest.mark.parametrize("height", [0.02, 0.6])
 def test_world_com_impulse_balance_and_snapshot_replay(scene, height):
     env = HandObjectEnv(scene)

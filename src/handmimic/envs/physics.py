@@ -168,9 +168,14 @@ class HandObjectEnv:
             for i, d in enumerate(self.datas):
                 d.ctrl[self.fa] = targets[i].cpu().numpy()
 
-    def step(self, actions):
+    def step(self, actions, targets=None):
         before = self.state()
-        p, q, j = st.action_targets(before, actions, smooth=self.smooth_actions)
+        if targets is None:
+            p, q, j = st.action_targets(before, actions, smooth=self.smooth_actions)
+        else:
+            if targets.shape != (self.n, 13):
+                raise ValueError(f"absolute targets must have shape {(self.n, 13)}")
+            p, q, j = targets.to(self.device).split((3, 4, 6), -1)
         self._set_fingers(j)
         self.contacts.clear()
         bad_warning = mujoco.mjtWarning.mjWARN_BADQACC
