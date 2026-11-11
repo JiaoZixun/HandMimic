@@ -171,6 +171,18 @@ class HandObjectEnv:
     def step(self, actions):
         before = self.state()
         p, q, j = st.action_targets(before, actions, smooth=self.smooth_actions)
+        return self.step_targets(torch.cat((p, q, j), -1), actions)
+
+    def step_targets(self, targets, action_memory=None):
+        """Execute explicit world-frame wrist pose and six drive qpos targets.
+
+        This is the shared endpoint-policy path: both learned WM predictions and
+        real simulation receive the exact same adapter output and PD targets.
+        """
+        before = self.state()
+        p, q, j = targets[..., :3], targets[..., 3:7], targets[..., 7:13]
+        if action_memory is None:
+            action_memory = torch.zeros(self.n, 12, device=self.device, dtype=before.dtype)
         self._set_fingers(j)
         self.contacts.clear()
         bad_warning = mujoco.mjtWarning.mjWARN_BADQACC
@@ -209,7 +221,7 @@ class HandObjectEnv:
                     d.xfrc_applied[self.root] = wrench[i].cpu().numpy()
                     mujoco.mj_step(self.model, d)
             self.contacts.collect()
-        self.memory = torch.cat((p, q, j, actions.clamp(-1, 1)), -1).detach()
+        self.memory = torch.cat((p, q, j, action_memory.clamp(-1, 1)), -1).detach()
         after = self.state()
         valid = torch.isfinite(after).all(-1) & (after[:, :50].abs().max(-1).values < 1e3)
         valid &= (after[:, st.WV].norm(dim=-1) < 10) & (after[:, st.WW].norm(dim=-1) < 200)
@@ -223,7 +235,7 @@ class HandObjectEnv:
                 device=self.device,
             )
         info = self.contacts.read()
-        info.update(valid=valid, targets=torch.cat((p, q, j), -1), clearance=self.clearance(after))
+        info.update(valid=valid, targets=targets, clearance=self.clearance(after))
         return after, info
 
     def clearance(self, states):

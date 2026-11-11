@@ -10,6 +10,7 @@ TASK_VERSION = "event-gated-contact-intent-clock-v3"
 
 OBJECT_REFERENCE_VERSION = 107
 OBJECT_CHECKPOINT_VERSION = 9
+ENDPOINT_CHECKPOINT_VERSION = 1
 
 
 def object_metadata():
@@ -31,6 +32,26 @@ def check_object_checkpoint(checkpoint):
         raise ValueError(
             "Object trajectory task requires its own v9 checkpoint; legacy weights are incompatible"
         )
+
+
+def endpoint_metadata():
+    return dict(
+        reference="object_reference_v7-static-contact-to-carry-intersection-v1",
+        task="ordered-se3-measured-motion-any-contact-bearing-v1",
+        action="object-frame-five-fingertip-palm-pose-v1",
+        adapter="inspire-fk-initialized-qpos-adapter-v1",
+        replay=8,
+        model="endpoint-conditioned-contact-rigid-v1",
+        state=STATE_VERSION,
+    )
+
+
+def check_endpoint_checkpoint(checkpoint):
+    if (
+        checkpoint.get("version") != ENDPOINT_CHECKPOINT_VERSION
+        or checkpoint.get("schema") != endpoint_metadata()
+    ):
+        raise ValueError("Endpoint task requires its own v1 checkpoint; low-level actions are incompatible")
 
 
 def metadata():

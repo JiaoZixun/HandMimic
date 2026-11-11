@@ -10,10 +10,12 @@ from scipy.spatial import cKDTree
 
 from .dexycb import YCB, _table_frame, sequences
 from .mano import _ModelUnpickler, _array, decode
+from .contact_intent import CONTACT_DISTANCE, INTENT_VERSION, intersect_contact_regions
 
 
-REGION_VERSION = 3
+REGION_VERSION = 6
 CONTACT_RADIUS = 0.025
+HOI_CONTACT_DISTANCE = CONTACT_DISTANCE
 
 
 def _finger_masks(model_path):
@@ -91,7 +93,7 @@ def _regions(object_transform, mano_vertices, object_points, finger_masks):
     region = np.zeros((frames, 5, 3), np.float32)
     radius = np.full((frames, 5), CONTACT_RADIUS, np.float32)
     confidence = np.zeros((frames, 5), np.float32)
-    minimum_distance = np.full(frames, np.inf, np.float32)
+    minimum_distance = np.full((frames, 5), np.inf, np.float32)
     for frame, transform in enumerate(object_transform):
         if not np.isfinite(mano_vertices[frame]).all():
             continue
@@ -99,7 +101,7 @@ def _regions(object_transform, mano_vertices, object_points, finger_masks):
         for finger, mask in enumerate(finger_masks):
             points = local[mask]
             distance, nearest = tree.query(points, workers=1)
-            minimum_distance[frame] = min(minimum_distance[frame], float(distance.min()))
+            minimum_distance[frame, finger] = float(distance.min())
             weight = np.exp(-np.square(distance / 0.018))
             support = min(1.0, float(weight.sum()) / 3.0)
             confidence[frame, finger] = float(weight.max()) * support
@@ -114,7 +116,7 @@ def _regions(object_transform, mano_vertices, object_points, finger_masks):
 
 def _phase_coverage(confidence, distance, floor):
     count = len(confidence)
-    contact = np.flatnonzero(distance < 0.015)
+    contact = np.flatnonzero(distance.min(-1) <= HOI_CONTACT_DISTANCE)
     lift = np.flatnonzero(np.convolve((floor - floor[0] > 0.025).astype(np.int8), np.ones(3), "full")[:count] >= 3)
     contact_start = int(contact[0]) if len(contact) else count
     operation_start = max(contact_start, int(lift[0]) if len(lift) else count)
@@ -151,7 +153,12 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
         output = destination / (name.replace("/", "__") + ".npz")
         try:
             with np.load(output, allow_pickle=False) as cached:
-                if int(cached["version"]) == REGION_VERSION and name in previous:
+                if (
+                    int(cached["version"]) == REGION_VERSION
+                    and "minimum_distance" in cached.files
+                    and int(cached["fixed_intent_version"]) == INTENT_VERSION
+                    and name in previous
+                ):
                     reports.append(previous[name])
                     continue
         except (OSError, KeyError, ValueError):
@@ -160,12 +167,16 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
             transform, hand, start = _mano_object_track(root, name, model_path)
             mesh_path = root / "models" / YCB[cfg.object_id - 1] / "textured_simple.obj"
             mesh = trimesh.load(mesh_path, force="mesh", process=False)
-            object_points, _ = trimesh.sample.sample_surface(mesh, 8192, seed=cfg.seed)
+            object_points, faces = trimesh.sample.sample_surface(mesh, 8192, seed=cfg.seed)
             region, radius, confidence, distance = _regions(transform, hand, object_points, masks)
             posed_vertices = np.einsum("tij,vj->tvi", transform[:, :3, :3], np.asarray(mesh.vertices)) + transform[:, None, :3, 3]
             floor = posed_vertices[..., 2].min(-1)
             coverage = _phase_coverage(confidence, distance, floor)
             source_time = np.arange(start, start + len(transform), dtype=np.float32) / 30.0
+            intent = intersect_contact_regions(
+                transform, region, radius, confidence, distance,
+                object_points, np.asarray(mesh.face_normals)[faces], source_time,
+            )
             report = dict(
                 source=name,
                 object_id=cfg.object_id,
@@ -173,6 +184,10 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
                 source_time_start=float(source_time[0]),
                 source_time_end=float(source_time[-1]),
                 phases=coverage,
+                fixed_intent_valid=bool(intent["fixed_intent_valid"]),
+                fixed_intent_source_frames=intent["fixed_intent_source_frames"].tolist(),
+                fixed_intent_surface_count=intent["fixed_intent_surface_count"].tolist(),
+                fixed_intent_constraint_count=intent["fixed_intent_constraint_count"].tolist(),
             )
             np.savez_compressed(
                 output,
@@ -182,7 +197,9 @@ def prepare_affordance(cfg, split="train", limit=100, names=None):
                 region=region,
                 radius=radius,
                 confidence=confidence,
+                minimum_distance=distance,
                 source_time=source_time,
+                **intent,
             )
             reports.append(report)
         except (ValueError, FileNotFoundError) as error:

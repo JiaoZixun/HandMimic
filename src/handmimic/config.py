@@ -83,6 +83,9 @@ class Config:
     gradient_every: int = 25
     response_every: int = 25
     validation_every: int = 25
+    endpoint_validation_every: int = 50
+    endpoint_adapter_only: bool = False
+    endpoint_shared_checkpoint: str | None = None
     compile_world_model: bool = False
     compile_mode: str = "default"
     profiling_every: int = 10
@@ -110,15 +113,19 @@ class Config:
     use_affordance: bool = True
 
     def validate(self):
-        if self.task not in ("contact_intent", "object_trajectory"):
+        if self.task not in ("contact_intent", "object_trajectory", "endpoint_trajectory"):
             raise ValueError("unknown task")
+        if self.task == "endpoint_trajectory" and not self.use_affordance:
+            raise ValueError("endpoint trajectory requires the fixed HOI contact-intent cache")
+        if self.endpoint_adapter_only and (self.task != "endpoint_trajectory" or not self.endpoint_shared_checkpoint):
+            raise ValueError("adapter-only training requires an endpoint shared checkpoint")
         if self.clock_evidence not in ("observable", "physics_diagnostic"):
             raise ValueError("unknown clock evidence source")
-        if self.task == "object_trajectory":
+        if self.task in ("object_trajectory", "endpoint_trajectory"):
             if self.object_id is None or not 1 <= self.object_id <= 21:
                 raise ValueError("object trajectory requires one YCB object_id in [1, 21]")
             if self.model_variant != "contact_rigid":
-                raise ValueError("object trajectory requires contact_rigid")
+                raise ValueError("object and endpoint trajectories require contact_rigid")
             if self.future_frames != 4:
                 raise ValueError("object trajectory uses current + 0.10/0.20/0.40 s goals")
             if self.episode_seconds <= self.hold_seconds or self.reference_time_scale < 1:
@@ -131,6 +138,8 @@ class Config:
                 raise ValueError("snapshot/probe probabilities must be in [0, 1]")
             if self.probe_steps < 1:
                 raise ValueError("probe_steps must be positive")
+            if self.endpoint_validation_every < 1:
+                raise ValueError("endpoint validation interval must be positive")
             if (
                 min(
                     self.response_steps,

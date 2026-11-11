@@ -96,7 +96,7 @@ def main():
     if a.command == "doctor":
         doctor(cfg)
     elif a.command == "prepare":
-        if cfg.task == "object_trajectory":
+        if cfg.task in ("object_trajectory", "endpoint_trajectory"):
             from .data.object_reference import prepare_object_reference
 
             for split in ("train", "val", "test") if a.split == "all" else (a.split,):
@@ -120,7 +120,7 @@ def main():
 
         print(json.dumps(upgrade_cache(cfg, a.split), indent=2))
     elif a.command == "train":
-        if cfg.task == "object_trajectory":
+        if cfg.task in ("object_trajectory", "endpoint_trajectory"):
             from .object_trainer import ObjectTrajectoryTrainer as Trainer
         else:
             from .trainer import Trainer
@@ -144,7 +144,7 @@ def main():
                     setattr(cfg, k, getattr(a, k))
             isolate_device(cfg)
         if a.command == "evaluate":
-            if cfg.task == "object_trajectory":
+            if cfg.task in ("object_trajectory", "endpoint_trajectory"):
                 from .object_evaluate import evaluate
             else:
                 from .evaluate import evaluate
@@ -156,7 +156,7 @@ def main():
             out.mkdir(parents=True, exist_ok=True)
             (out / "report.json").write_text(json.dumps(report, indent=2))
         elif a.command == "diagnose":
-            if cfg.task == "object_trajectory":
+            if cfg.task in ("object_trajectory", "endpoint_trajectory"):
                 from .object_evaluate import evaluate_dynamics
             else:
                 from .diagnostics import evaluate_dynamics
@@ -167,7 +167,7 @@ def main():
             Path(a.output).parent.mkdir(parents=True, exist_ok=True)
             Path(a.output).write_text(json.dumps(report, indent=2))
         else:
-            if cfg.task == "object_trajectory":
+            if cfg.task in ("object_trajectory", "endpoint_trajectory"):
                 from .data.object_viz import render_triptych
             else:
                 from .visualize import render_triptych

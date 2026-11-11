@@ -67,6 +67,24 @@ def test_fk_palm_calibration_and_control_memory(scene):
     env.close()
 
 
+def test_explicit_adapter_targets_are_the_pd_and_world_model_targets(scene):
+    env = HandObjectEnv(scene)
+    state = tabletop(env)
+    target_action = torch.zeros(1, 12)
+    target_action[:, 6:] = -0.5
+    wrist_p, wrist_q, drive = st.action_targets(state, target_action, smooth=True)
+    targets = torch.cat((wrist_p, wrist_q, drive), -1)
+    memory = torch.linspace(-1, 1, 12)[None]
+
+    after, info = env.step_targets(targets, memory)
+
+    torch.testing.assert_close(info["targets"], targets)
+    torch.testing.assert_close(after[:, 50:63], targets)
+    torch.testing.assert_close(after[:, 63:75], memory)
+    assert info["valid"].all()
+    env.close()
+
+
 @pytest.mark.parametrize("height", [0.02, 0.6])
 def test_world_com_impulse_balance_and_snapshot_replay(scene, height):
     env = HandObjectEnv(scene)

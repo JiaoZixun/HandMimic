@@ -11,20 +11,23 @@ import torch
 from .data.object_reference import ObjectReferenceLibrary
 from .models import state as st
 from .models.object_policy import ObjectActor
+from .models.endpoint_policy import EndpointPolicy
 from .object_runner import ObjectRunner
 from .object_task import BearingEstimator, ELAPSED, LATCH, LOSS_TIME
 from .rewards import failure
 from .rotations import conj, log, mul
-from .schema import check_object_checkpoint
-from .starts import bearing_certificate
+from .schema import check_object_checkpoint, check_endpoint_checkpoint
+from .models.endpoint_policy import endpoint_observation
 
 
 @torch.no_grad()
 def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=None, estimator=None):
     if actor is None:
         saved = torch.load(checkpoint, map_location=cfg.device, weights_only=False)
-        check_object_checkpoint(saved)
-        actor = ObjectActor(cfg.hidden, cfg.history, 4).to(cfg.device)
+        endpoint_mode = cfg.task == "endpoint_trajectory"
+        (check_endpoint_checkpoint if endpoint_mode else check_object_checkpoint)(saved)
+        actor = (EndpointPolicy(cfg.hidden, cfg.history, 4).to(cfg.device) if endpoint_mode
+                 else ObjectActor(cfg.hidden, cfg.history, 4).to(cfg.device))
         actor.load_state_dict(saved["actor"])
         estimator = BearingEstimator().to(cfg.device)
         estimator.load_state_dict(saved["estimator"])
@@ -40,6 +43,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         cfg.grasp_buffer_seconds,
         cfg.object_id,
         use_affordance=cfg.use_affordance,
+        require_fixed_intent=cfg.task == "endpoint_trajectory",
     )
     was_training = actor.training
     actor.eval()
@@ -54,7 +58,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
             clip = torch.tensor([clip_id], dtype=torch.long, device=cfg.device)
             runner.reset(ids, clip_ids=clip, home_only=True, seed=seed)
             initial = runner.env.state()[0].cpu().numpy().copy()
-            trace, memories, positions, angles = [], [], [], []
+            trace, memories, positions, angles, endpoint_errors = [], [], [], [], []
             events = {}
             physical_trace, saturation = [], []
             consecutive = longest = 0
@@ -63,13 +67,35 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
 
             for index in range(steps):
                 state = runner.env.state()
-                goals = library.goals(state, runner.ids, runner.task)
-                action = actor(runner.history, goals, runner.geometry)
+                goals = (
+                    library.endpoint_goals(state, runner.ids, runner.task)
+                    if runner.endpoint_mode
+                    else library.goals(state, runner.ids, runner.task)
+                )
+                if runner.endpoint_mode:
+                    action, targets, endpoints = actor.act(
+                        runner.history, goals, runner.geometry, state
+                    )
+                    confidence = library.fixed_intent_confidence[clip_id]
+                else:
+                    action = actor(runner.history, goals, runner.geometry)
+                    targets = None
                 saturation.append((action[0, 6:].abs() > 0.95).float().cpu().numpy())
-                nxt, info = runner.env.step(action)
+                nxt, info = (
+                    runner.env.step_targets(targets, action)
+                    if runner.endpoint_mode
+                    else runner.env.step(action)
+                )
                 info["dt"] = cfg.dt
+                if runner.endpoint_mode:
+                    actual_tips = endpoint_observation(nxt)[0, :15].reshape(5, 3)
+                    distances = (actual_tips - library.fixed_intent_anchor[clip_id]).norm(dim=-1)
+                    endpoint_errors.append(float((distances * confidence).sum() / confidence.sum().clamp_min(1e-6)))
+                    if bool(((distances <= library.fixed_intent_radius[clip_id] + 0.01)
+                             & (confidence > 0.05)).any()):
+                        events.setdefault("intent_region_reached", (index + 1) * cfg.dt)
                 runner.advance(state, nxt, info, estimator)
-                physical = bearing_certificate(info, cfg.lift_clearance, cfg.max_slip)
+                physical = runner.bearing(info)
                 consecutive = consecutive + 1 if bool(physical[0]) else 0
                 longest = max(longest, consecutive)
                 measured = runner.monitor.update(nxt, info, runner.task[:, ELAPSED], task=runner.task)
@@ -89,7 +115,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 simultaneous = float(info["opposed"][0]) > 0.5
                 weight = float(info["weight"][0])
                 unloaded = (
-                    simultaneous
+                    (simultaneous or runner.endpoint_mode)
                     and float(info["impulse"][0, 6, 2]) < 0.15 * weight * cfg.dt
                     and float(info["impulse"][0, :6, 2].sum()) > 0.45 * weight * cfg.dt
                 )
@@ -119,7 +145,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                 "bearing_lost" if float(runner.task[0, LOSS_TIME]) >= cfg.bearing_loss_timeout else
                 "grasp_window_timeout" if float(runner.task[0, LATCH]) < 0.5 else
                 "timeout_without_contact" if "contact" not in events else
-                "timeout_without_opposition" if "opposed_clamp" not in events else
+                "timeout_without_opposition" if not runner.endpoint_mode and "opposed_clamp" not in events else
                 "timeout_without_unloading" if "table_unloaded" not in events else
                 "timeout_without_012s_bearing" if "certified_012s" not in events else
                 "lost_bearing_or_transport"
@@ -147,6 +173,9 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     path_landmark_coverage=float(measured["path_coverage"][0]),
                     object_position_rmse_m=float(np.sqrt(np.mean(np.square(positions)))),
                     object_rotation_rmse_rad=float(np.sqrt(np.mean(np.square(angles)))),
+                    intent_mode="contact_to_carry_intersection" if runner.endpoint_mode else None,
+                    fixed_intent_source_frames=(library.fixed_intent_source_frames[clip_id].tolist() if runner.endpoint_mode else None),
+                    endpoint_intent_error_m=(float(np.mean(endpoint_errors)) if endpoint_errors else None),
                     events=events,
                     finger_action_saturation=np.mean(saturation, axis=0).tolist(),
                     opposed_contact_fraction=float(np.mean([item["opposed"] > 0.5 for item in physical_trace])),
@@ -190,6 +219,11 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
         opposed_load_rate=float(np.mean(["opposed_clamp" in item["events"] for item in reports])) if reports else 0.0,
         table_unload_rate=float(np.mean(["table_unloaded" in item["events"] for item in reports])) if reports else 0.0,
         bearing_012s_rate=float(np.mean(["certified_012s" in item["events"] for item in reports])) if reports else 0.0,
+        intent_region_reached_rate=float(np.mean(["intent_region_reached" in item["events"] for item in reports])) if reports else 0.0,
+        endpoint_intent_error_m=(
+            float(np.mean([item["endpoint_intent_error_m"] for item in reports if item["endpoint_intent_error_m"] is not None]))
+            if any(item["endpoint_intent_error_m"] is not None for item in reports) else None
+        ),
         provenance=dict(
             checkpoint=str(checkpoint) if checkpoint else None,
             checkpoint_sha256=hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest() if checkpoint else None,
@@ -204,7 +238,7 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
 def evaluate_dynamics(cfg, checkpoint, split="test", initial_checkpoint=None):
     """Return the held-out causal-response audit saved by the trainer."""
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    check_object_checkpoint(saved)
+    (check_endpoint_checkpoint if cfg.task == "endpoint_trajectory" else check_object_checkpoint)(saved)
     report_path = Path(checkpoint).parent / "wm_validation.json"
     if not report_path.exists():
         return dict(
@@ -216,6 +250,6 @@ def evaluate_dynamics(cfg, checkpoint, split="test", initial_checkpoint=None):
     report.update(split=split, available=True, source=str(report_path))
     if initial_checkpoint:
         initial = torch.load(initial_checkpoint, map_location="cpu", weights_only=False)
-        check_object_checkpoint(initial)
+        (check_endpoint_checkpoint if cfg.task == "endpoint_trajectory" else check_object_checkpoint)(initial)
         report["initial_iteration"] = initial["iteration"]
     return report

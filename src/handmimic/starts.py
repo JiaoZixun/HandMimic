@@ -58,7 +58,7 @@ class SnapshotBank:
         return {k: v[chosen].clone() for k, v in self.data.items()}
 
 
-def bearing_certificate(info, minimum_clearance=0.012, max_slip=0.05):
+def bearing_certificate(info, minimum_clearance=0.012, max_slip=0.05, require_opposition=True):
     """Hard thresholds are confined to certification/evaluation, never BPTT weights."""
     weight = info["weight"].clamp_min(0.01)
     hand = info["impulse"][..., :6, 2].sum(-1)
@@ -68,9 +68,9 @@ def bearing_certificate(info, minimum_clearance=0.012, max_slip=0.05):
     opposing = (loaded[..., 0] > 0.05 * weight) & (loaded[..., 1:5].amax(-1) > 0.05 * weight)
     active = (loaded[..., :6] > 0.02 * weight[..., None]).float()
     slip = (info["slip"][..., :6] * active).sum(-1) / active.sum(-1).clamp_min(1)
+    contact = ((info["opposed"] > 0.5) & opposing) if require_opposition else active.any(-1)
     return (
-        (info["opposed"] > 0.5)
-        & opposing
+        contact
         & (hand > 0.45 * weight * dt)
         & (table < 0.15 * weight * dt)
         & (info["clearance"] > minimum_clearance)

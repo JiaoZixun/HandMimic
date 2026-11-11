@@ -16,7 +16,7 @@ FEATURE_DIM = st.FEATURE_DIM + TASK_DIM + 7
 GOAL_DIM = 36
 
 
-def physical_bearing(info):
+def physical_bearing(info, require_opposition=True):
     p = physical_grasp_terms(info)
     weight = info["weight"].clamp_min(0.01)
     loads = info["normal_load"]
@@ -25,7 +25,10 @@ def physical_bearing(info):
     simultaneous = smoothstep(info["opposed"] / 0.6)
     slip = 1 - smoothstep((p["slip"] - 0.02) / 0.03)
     clear = smoothstep((info["clearance"] - 0.006) / 0.006)
-    return thumb * other * simultaneous * p["hand_support"] * p["unload"] * clear * slip
+    contact = thumb * other * simultaneous if require_opposition else smoothstep(
+        (loads[..., :6].sum(-1) / weight - 0.02) / 0.10
+    )
+    return contact * p["hand_support"] * p["unload"] * clear * slip
 
 
 def initial_task(state):
@@ -131,6 +134,11 @@ def update_task(state, task, bearing, library, ids, dt=0.02):
 
 
 class ObjectRewards:
+    require_opposition = True
+
+    def bearing(self, info):
+        return physical_bearing(info, require_opposition=self.require_opposition)
+
     def __init__(self, cfg, library):
         self.cfg, self.library = cfg, library
         self.geometry = InteractionGeometry()
@@ -181,15 +189,22 @@ class ObjectRewards:
         reach, _ = self.reach(state, geometry, local)
         opposition = self.opposition(state, geometry, local)
         physical = physical_grasp_terms(info)
-        bearing = physical_bearing(info)
+        bearing = self.bearing(info)
         support = physical["opposed"] * (
             0.35 * physical["hand_support"] + 0.3 * physical["unload"] + 0.35 * physical["lift"]
         )
+        if not self.require_opposition:
+            # Contact topology is learned from task response. No thumb/other
+            # grouping contributes a target, bonus or gate in the endpoint task.
+            opposition = torch.zeros_like(reach)
+            support = (0.35 * physical["hand_support"]
+                       + 0.3 * torch.minimum(physical["hand_support"], physical["unload"])
+                       + 0.35 * bearing)
         affordance, affordance_valid = self.affordance_match(state, task, ids, geometry, local)
         progress = task[..., MARKS].sum(-1) / self.library.landmark_valid[ids].sum(-1).clamp_min(1)
         phi = (
             0.8 * reach
-            + 0.7 * (0.6 * opposition + 0.4 * physical["opposed"])
+            + (0.7 * (0.6 * opposition + 0.4 * physical["opposed"]) if self.require_opposition else 0)
             + support
             + 0.35 * affordance
             + 1.2 * progress
@@ -215,7 +230,7 @@ class ObjectRewards:
         angle = log(mul(conj(ref["quaternion"]), state[..., st.OQ]))
         rotation = 1 - torch.cos(angle.norm(dim=-1))
         path = pos / (pos + 0.03**2) + 0.25 * rotation
-        b = physical_bearing(info)
+        b = self.bearing(info)
         elapsed = task[..., ELAPSED]
         schedule = task[..., LATCH]
         contact_stage = smoothstep(
@@ -231,7 +246,7 @@ class ObjectRewards:
         table_impulse = info["impulse"][..., 6, 2] / (weight * self.cfg.dt)
         load_cost = contact_stage * (
             0.08 * torch.relu(0.25 - hand_load)
-            + 0.06 * (1 - thumb_load * other_load)
+            + (0.06 * (1 - thumb_load * other_load) if self.require_opposition else 0)
             + 0.06 * torch.relu(0.18 - upward_impulse)
             + 0.04 * torch.relu(table_impulse - 0.65)
         )
@@ -293,7 +308,7 @@ class ObjectRewards:
             hs = smoothstep((next_task[..., FINAL_HOLD] - (self.cfg.hold_seconds - 0.04)) / 0.04)
             drop = (
                 next_task[..., LATCH]
-                * (1 - physical_bearing(info))
+                * (1 - self.bearing(info))
                 * smoothstep((0.006 - info["clearance"]) / 0.006)
             )
             hf = 0.1 * drop
@@ -327,9 +342,12 @@ def task_timeouts(task, cfg):
 class HardTaskMonitor:
     """Physical bearing starts a fixed-rate clock shared by training and evaluation."""
 
-    def __init__(self, n, device, cfg, library, ids, initial):
+    def __init__(self, n, device, cfg, library, ids, initial, endpoint_progress=False):
         self.cfg, self.library, self.ids = cfg, library, ids
-        self.task = initial_task(initial)
+        self.endpoint_progress = endpoint_progress
+        from .endpoint_task import initial_endpoint_task
+        self.initial_task_fn = initial_endpoint_task if endpoint_progress else initial_task
+        self.task = self.initial_task_fn(initial)
         self.steps = torch.zeros(n, device=device, dtype=torch.long)
         self.longest = torch.zeros_like(self.steps)
         self.hold = torch.zeros_like(self.steps)
@@ -351,7 +369,7 @@ class HardTaskMonitor:
 
     def reset(self, ids, clips, states):
         self.ids[ids] = clips
-        self.task[ids] = initial_task(states)
+        self.task[ids] = self.initial_task_fn(states)
         for name in (
             "steps",
             "longest",
@@ -368,14 +386,21 @@ class HardTaskMonitor:
     def update(self, state, info, elapsed, task=None):
         from .starts import bearing_certificate
 
-        bearing = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
+        bearing = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip,
+                                      require_opposition=not self.endpoint_progress)
         first_bearing = (self.task[:, LATCH] < 0.5) & bearing
         self.alignment = torch.where(first_bearing, elapsed - self.cfg.dt, self.alignment)
         self.steps = torch.where(bearing, self.steps + 1, 0)
         self.longest = torch.maximum(self.longest, self.steps)
         previous_clock = self.task[:, TAU].clone()
-        self.task = (update_task(state, self.task, bearing.to(state.dtype), self.library, self.ids, self.cfg.dt)
-                     if task is None else task.clone())
+        if task is not None:
+            self.task = task.clone()
+        elif self.endpoint_progress:
+            from .endpoint_task import update_endpoint_task
+            self.task = update_endpoint_task(state, self.task, bearing.to(state.dtype), self.library,
+                                             self.ids, self.cfg.dt, self.cfg.certify_steps * self.cfg.dt)
+        else:
+            self.task = update_task(state, self.task, bearing.to(state.dtype), self.library, self.ids, self.cfg.dt)
         raw_clock = self.task[:, TAU]
         end_time = (self.library.lengths[self.ids] - 1) * self.cfg.dt
         self.clock = raw_clock.clamp_min(0).minimum(end_time)
@@ -388,19 +413,23 @@ class HardTaskMonitor:
         self.path_samples += active.float()
         landmarks = self.library.landmarks(self.ids, self.task)
         count = landmarks["valid"].sum(-1).long()
-        row = torch.arange(len(state), device=state.device)
-        j = self.next_mark.minimum(count - 1)
-        dp = (state[:, st.OP] - landmarks["position"][row, j]).norm(dim=-1)
-        dq = log(mul(conj(landmarks["quaternion"][row, j]), state[:, st.OQ])).norm(dim=-1)
-        hit = (
-            bearing
-            & (dp < 0.03)
-            & (dq < torch.pi / 9)
-            & (self.next_mark < count)
-            & ((self.clock - landmarks["time"][row, j]).abs() <= 0.5)
-            & (self.task[:, LATCH] > 0.5)
-        )
-        self.next_mark += hit.long()
+        if self.endpoint_progress:
+            marks = self.task[:, MARKS]
+            self.next_mark = (marks >= 1 - 1e-6).sum(-1).long()
+        else:
+            row = torch.arange(len(state), device=state.device)
+            j = self.next_mark.minimum(count - 1)
+            dp = (state[:, st.OP] - landmarks["position"][row, j]).norm(dim=-1)
+            dq = log(mul(conj(landmarks["quaternion"][row, j]), state[:, st.OQ])).norm(dim=-1)
+            hit = (
+                bearing
+                & (dp < 0.03)
+                & (dq < torch.pi / 9)
+                & (self.next_mark < count)
+                & ((self.clock - landmarks["time"][row, j]).abs() <= 0.5)
+                & (self.task[:, LATCH] > 0.5)
+            )
+            self.next_mark += hit.long()
         # Denominator includes the full expected path, including unexecuted suffix.
         expected = torch.floor(end_time / self.cfg.dt) + 1
         fraction = self.inliers / expected.clamp_min(1)
@@ -420,6 +449,6 @@ class HardTaskMonitor:
             position_error=pe,
             rotation_error=re,
             path_inlier_fraction=fraction,
-            path_coverage=self.next_mark / count,
+            path_coverage=(self.task[:, MARKS].sum(-1) / count if self.endpoint_progress else self.next_mark / count),
             clock=self.clock,
         )

@@ -1,12 +1,10 @@
 """Robot-geometry starts, real rollouts and complete dynamic state restoration."""
 
-from pathlib import Path
 import torch
 from .envs.physics import HandObjectEnv
 from .models import state as st
 from .object_task import (
     TASK_DIM,
-    FEATURE_DIM,
     ELAPSED,
     TAU,
     task_timeouts,
@@ -18,6 +16,10 @@ from .object_task import (
 from .rotations import apply, mul
 from .starts import SnapshotBank, bearing_certificate
 from .rewards import failure
+from .endpoint_task import (
+    ENDPOINT_TASK_DIM, endpoint_features, initial_endpoint_task, update_endpoint_task,
+)
+from .models.endpoint_policy import targets_to_action, smooth_targets
 
 
 def empty_info(state, context, dt):
@@ -83,6 +85,10 @@ def reset_banks(cfg, library):
 class ObjectRunner:
     def __init__(self, cfg, library, n):
         self.cfg, self.lib, self.n = cfg, library, n
+        self.endpoint_mode = cfg.task == "endpoint_trajectory"
+        self.feature_fn = endpoint_features if self.endpoint_mode else features
+        self.initial_task_fn = initial_endpoint_task if self.endpoint_mode else initial_task
+        task_dim = ENDPOINT_TASK_DIM if self.endpoint_mode else TASK_DIM
         self.env = HandObjectEnv(
             library.object_dir / "scene.xml",
             n,
@@ -95,8 +101,9 @@ class ObjectRunner:
         self.geometry = library.geometry.expand(n, -1)
         self.context = self.env.context
         self.ids = torch.zeros(n, device=cfg.device, dtype=torch.long)
-        self.task = torch.zeros(n, TASK_DIM, device=cfg.device)
-        self.history = torch.zeros(n, cfg.history, FEATURE_DIM, device=cfg.device)
+        self.task = torch.zeros(n, task_dim, device=cfg.device)
+        feature_dim = self.feature_fn(st.initial_state(1, cfg.device), self.task[:1]).shape[-1]
+        self.history = torch.zeros(n, cfg.history, feature_dim, device=cfg.device)
         self.snapshots = SnapshotBank(cfg.snapshot_capacity)
         self.bank, self.bank_lengths, self.bank_elapsed = reset_banks(cfg, library)
         self.last_info = empty_info(st.initial_state(n, cfg.device), self.context, cfg.dt)
@@ -115,6 +122,7 @@ class ObjectRunner:
             library,
             self.ids.clone(),
             self.env.state(),
+            endpoint_progress=self.endpoint_mode,
         )
         self.episode_time = torch.zeros(n, device=cfg.device)
 
@@ -143,9 +151,9 @@ class ObjectRunner:
         self.env.reset(states, ids)
         self.ids[ids] = clips
         current = self.env.state()[ids]
-        self.task[ids] = initial_task(current)
+        self.task[ids] = self.initial_task_fn(current)
         self.task[ids, ELAPSED] = self.bank_elapsed[clips, choice]
-        self.history[ids] = features(current, self.task[ids])[:, None].expand(
+        self.history[ids] = self.feature_fn(current, self.task[ids])[:, None].expand(
             -1, self.cfg.history, -1
         )
         self.certified[ids] = 0
@@ -183,11 +191,17 @@ class ObjectRunner:
         return task_timeouts(self.task, self.cfg)
 
     def advance(self, before, nxt, info, estimator):
-        evidence = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip).to(nxt.dtype)
+        evidence = self.bearing(info).to(nxt.dtype)
         self.episode_time += self.cfg.dt
-        self.task = update_task(nxt, self.task, evidence, self.lib, self.ids, self.cfg.dt)
-        self.history = torch.cat((self.history[:, 1:], features(nxt, self.task)[:, None]), 1)
+        update = update_endpoint_task if self.endpoint_mode else update_task
+        options = dict(certify_seconds=self.cfg.certify_steps * self.cfg.dt) if self.endpoint_mode else {}
+        self.task = update(nxt, self.task, evidence, self.lib, self.ids, self.cfg.dt, **options)
+        self.history = torch.cat((self.history[:, 1:], self.feature_fn(nxt, self.task)[:, None]), 1)
         return evidence
+
+    def bearing(self, info):
+        return bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip,
+                                   require_opposition=not self.endpoint_mode)
 
     @torch.no_grad()
     def collect(self, actor, estimator, reward, replay, iteration):
@@ -196,27 +210,45 @@ class ObjectRunner:
             s = self.env.state()
             m = self.task.clone()
             clip = self.ids.clone()
-            goals = self.lib.goals(s, clip, m)
-            action = actor(self.history, goals, self.geometry)
-            noise = self.cfg.noise * torch.randn_like(action)
-            action = torch.tanh(torch.atanh(action.clamp(-0.9999, 0.9999)) + noise)
+            goals = self.lib.endpoint_goals(s, clip, m) if self.endpoint_mode else self.lib.goals(s, clip, m)
+            if self.endpoint_mode:
+                endpoints = actor.shared(self.history, goals, self.geometry)
+                noise = torch.randn_like(endpoints)
+                noise[..., :18] *= 0.005 * self.cfg.noise / 0.1
+                noise[..., 18:] *= 0.02 * self.cfg.noise / 0.1
+                endpoints = endpoints + noise
+                targets = smooth_targets(s, actor.adapter(s, endpoints))
+                action = targets_to_action(s, targets)
+            else:
+                action = actor(self.history, goals, self.geometry)
+                noise = self.cfg.noise * torch.randn_like(action)
+                action = torch.tanh(torch.atanh(action.clamp(-0.9999, 0.9999)) + noise)
+                targets = None
             # Short real-physics probes are data collection, never supervised policy targets.
             distance = reward.reach(s, self.geometry)[1]
             contact_before = self.last_info["normal_load"][:, :6].amax(-1) > 0.02 * self.last_info["weight"]
             trigger = ((distance < 0.06) | contact_before) & (self.probe_remaining == 0)
             trigger &= torch.rand(self.n, device=s.device) < self.cfg.probe_probability
+            if self.endpoint_mode:
+                # Endpoint exploration is applied before the qpos adapter above;
+                # a low-level probe would desynchronize target and action memory.
+                trigger.zero_()
             self.probe_remaining[trigger] = self.cfg.probe_steps
             # Independent wrist and finger directions; duration starts on proximity/contact.
             self.probe_delta[trigger] = torch.randn(int(trigger.sum()), 12, device=s.device) * 0.25
             near = self.probe_remaining > 0
             action = torch.where(near[:, None], (action + self.probe_delta).clamp(-1, 1), action)
             self.probe_remaining.sub_(1).clamp_min_(0)
-            nxt, info = self.env.step(action)
+            nxt, info = (
+                self.env.step_targets(targets, action)
+                if self.endpoint_mode
+                else self.env.step(action)
+            )
             info["dt"] = self.cfg.dt
             info["probe_type"] = near.to(s.dtype)
             evidence = self.advance(s, nxt, info, estimator)
             failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
-            hard = bearing_certificate(info, self.cfg.lift_clearance, self.cfg.max_slip)
+            hard = self.bearing(info)
             self.certified = torch.where(hard, self.certified + 1, 0)
             # Hard training success is checked independently, never from estimator's soft hold.
             monitored = self.monitor.update(nxt, info, self.task[:, ELAPSED], task=self.task)

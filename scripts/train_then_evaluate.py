@@ -171,21 +171,24 @@ def main():
             "",
             f"Training: {training_result['completed_iterations']} / {cfg.iterations} iterations. Wall limit: {args.minutes:g} minutes (0 means no limit). GPU {args.physical_gpu}. Environments: {cfg.num_envs}.",
             "",
-            "| Split | Evaluated / available | First contact | Opposed load | Table unload | Bearing 0.12 s | Grasp 2 s | Full transport |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Split | Evaluated / available | Intent region | First contact | Opposed load | Table unload | Bearing 0.12 s | Grasp 2 s | Full transport |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for split in ("train", "val", "test"):
             result = json.loads((run / f"eval_{split}" / "report.json").read_text())
             lines.append(
-                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result['first_contact_rate']:.2%} | {result['opposed_load_rate']:.2%} | {result['table_unload_rate']:.2%} | {result['bearing_012s_rate']:.2%} | {result['grasp_2s_success_rate']:.2%} | {result['transport_success_rate']:.2%} |"
+                f"| {split} | {result['evaluated_clips']} / {result['available_clips']} | {result.get('intent_region_reached_rate', 0):.2%} | {result['first_contact_rate']:.2%} | {result['opposed_load_rate']:.2%} | {result['table_unload_rate']:.2%} | {result['bearing_012s_rate']:.2%} | {result['grasp_2s_success_rate']:.2%} | {result['transport_success_rate']:.2%} |"
             )
         lines += [
             "",
             "Train evaluation limit is 100 unique clips; all available clips are used when fewer exist.",
             "Videos, when available: train_triptych.mp4 and test_triptych.mp4. Fixed first clips, no selection by outcome.",
-            "Success requires simultaneous loaded opposition, hand support, table unloading, clearance, low slip and actual continuous hold time. Carry-snapshot diagnostics do not count toward tabletop task success.",
+            ("Endpoint task success requires actual hand support, table unloading, clearance, low slip, ordered object motion and continuous hold time; opposition is diagnostic only."
+             if cfg.task == "endpoint_trajectory" else
+             "Success requires simultaneous loaded opposition, hand support, table unloading, clearance, low slip and actual continuous hold time.")
+            + " Carry-snapshot diagnostics do not count toward tabletop task success.",
             ("Physics reports expose the trainer's last replay validation and held-out source-clip intervention groups; they are not new dynamics rollouts on each named evaluation split."
-             if cfg.task == "object_trajectory" else
+             if cfg.task in ("object_trajectory", "endpoint_trajectory") else
              "Physics reports compare contact-conditioned model errors against frozen-object, constant-velocity and initial-WM baselines on fresh simulator transitions."),
         ]
         (run / "EVALUATION.md").write_text("\n".join(lines) + "\n")

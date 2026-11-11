@@ -15,6 +15,8 @@ import trimesh
 
 from .dexycb import YCB, load_object_trajectory, sequences
 from .derived import geometry_assets
+from .contact_regions import HOI_CONTACT_DISTANCE
+from .contact_intent import INTENT_VERSION
 from ..models import state as st
 from ..robot import build_scene_xml
 from ..schema import OBJECT_REFERENCE_VERSION
@@ -128,7 +130,9 @@ def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds
             affordance=np.zeros((len(intent_time), len(points)), np.float32),
             affordance_valid=np.zeros(len(intent_time), np.bool_),
             affordance_anchor=np.zeros((len(intent_time), 5, 3), np.float32),
+            affordance_radius=np.zeros((len(intent_time), 5), np.float32),
             affordance_confidence=np.zeros((len(intent_time), 5), np.float32),
+            hoi_contact=np.zeros(len(intent_time), np.bool_),
             affordance_time=intent_time,
             label_source="",
             label_sha256="",
@@ -163,20 +167,40 @@ def _aligned_labels(raw, reference, points, label_path, dt, grasp_buffer_seconds
         confidence[(source_time < label_time[0]) | (source_time > label_time[-1])] = 0
         radii = np.asarray(labels["radius"], np.float32)
         radius = radii[lo] * (1 - alpha[:, None]) + radii[hi] * alpha[:, None]
+        distance_values = np.asarray(
+            labels["minimum_distance"] if "minimum_distance" in labels else np.full(len(label_time), np.inf),
+            np.float32,
+        )
+        if distance_values.shape == (len(label_time), 5):
+            distance_values = distance_values.min(-1)
+        if distance_values.shape != (len(label_time),):
+            raise ValueError(f"invalid HOI hand/object distance: {label_path}")
+        valid_distance = np.isfinite(distance_values[lo]) & np.isfinite(distance_values[hi])
+        distance = np.full(len(intent_time), np.inf, np.float32)
+        distance[valid_distance] = (
+            distance_values[lo[valid_distance]] * (1 - alpha[valid_distance])
+            + distance_values[hi[valid_distance]] * alpha[valid_distance]
+        )
+        distance[(source_time < label_time[0]) | (source_time > label_time[-1])] = np.inf
+        hoi_contact = np.isfinite(distance) & (distance <= HOI_CONTACT_DISTANCE)
         d2 = ((anchor[:, :, None, :] - points[None, None, :, :]) ** 2).sum(-1)
         local_affordance = confidence[:, :, None] * np.exp(-d2 / (2 * radius[:, :, None] ** 2))
         affordance = 1 - np.prod(1 - np.clip(local_affordance, 0, 1), axis=1)
 
         affordance_valid = confidence.max(-1) > 0.05
         affordance[~affordance_valid] = 0
+        fixed_intent = {name: labels[name].copy() for name in labels.files if name.startswith("fixed_intent_")}
         return dict(
             affordance=affordance.astype(np.float32),
             affordance_valid=affordance_valid,
             affordance_anchor=anchor.astype(np.float32),
+            affordance_radius=radius.astype(np.float32),
             affordance_confidence=confidence.astype(np.float32),
+            hoi_contact=hoi_contact,
             affordance_time=intent_time,
             label_source=str(labels["source"]),
             label_sha256=hashlib.sha256(label_path.read_bytes()).hexdigest(),
+            **fixed_intent,
         )
 
 
@@ -237,6 +261,10 @@ def prepare_object_reference(cfg, split="train", limit=100, names=None):
                     int(d["version"]) == OBJECT_REFERENCE_VERSION
                     and len(d["affordance"]) == expected_affordance_frames
                     and str(d["label_sha256"]) == label_hash
+                    and (
+                        cfg.task != "endpoint_trajectory"
+                        or ("fixed_intent_version" in d and int(d["fixed_intent_version"]) == INTENT_VERSION)
+                    )
                 ):
                     reports.append(dict(source=name, path=str(dest), reused=True))
                     continue
@@ -322,6 +350,7 @@ class ObjectReferenceLibrary:
         grasp_buffer_seconds=0.5,
         object_id=1,
         use_affordance=True,
+        require_fixed_intent=False,
     ):
         self.device = torch.device(device)
         self.object_id = object_id
@@ -343,6 +372,19 @@ class ObjectReferenceLibrary:
                 )
                 q = q.as_quat()[:, [3, 0, 1, 2]].astype(np.float32)
                 q[1:] *= np.cumprod(np.where((q[1:] * q[:-1]).sum(-1) < 0, -1, 1))[:, None]
+                if "affordance_confidence" in source:
+                    confidence = source["affordance_confidence"]
+                    intent_count = len(confidence)
+                elif "affordance_anchor" in source:
+                    intent_count = len(source["affordance_anchor"])
+                    confidence = np.zeros((intent_count, 5), np.float32)
+                else:
+                    intent_count = len(p)
+                    confidence = np.zeros((intent_count, 5), np.float32)
+
+                def intent_value(name, default):
+                    return source[name] if name in source else default
+
                 self.clips.append(
                     {
                         "position": torch.as_tensor(p.astype(np.float32), device=device),
@@ -360,24 +402,42 @@ class ObjectReferenceLibrary:
                         "source_id": str(source["source_id"]),
                         "object_id": object_id,
                         "affordance": torch.as_tensor(
-                            source["affordance"] if "affordance" in source else np.zeros((len(p), 64), np.float32),
+                            intent_value("affordance", np.zeros((intent_count, 64), np.float32)),
                             device=device,
                         ),
                         "affordance_valid": torch.as_tensor(
-                            source["affordance_valid"] if "affordance_valid" in source else np.zeros(len(p), np.bool_),
+                            intent_value("affordance_valid", np.zeros(intent_count, np.bool_)),
                             device=device,
                             dtype=torch.float32,
                         ),
                         "affordance_anchor": torch.as_tensor(
-                            source["affordance_anchor"] if "affordance_anchor" in source else np.zeros((len(p), 5, 3), np.float32),
+                            intent_value("affordance_anchor", np.zeros((intent_count, 5, 3), np.float32)),
                             device=device,
                         ),
-                        "affordance_confidence": torch.as_tensor(
-                            source["affordance_confidence"] if "affordance_confidence" in source else np.zeros((len(p), 5), np.float32),
+                        "affordance_time": torch.as_tensor(
+                            intent_value("affordance_time", np.arange(intent_count, dtype=np.float32) * dt),
                             device=device,
+                        ),
+                        "t_task_start": float(source["t_task_start"]) if "t_task_start" in source else 0.0,
+                        "time_scale": float(source["time_scale"]) if "time_scale" in source else 1.0,
+                        "affordance_confidence": torch.as_tensor(
+                            confidence,
+                            device=device,
+                        ),
+                        "affordance_radius": torch.as_tensor(
+                            intent_value("affordance_radius", np.full((intent_count, 5), 0.025, np.float32)),
+                            device=device,
+                        ),
+                        "hoi_contact": torch.as_tensor(
+                            intent_value("hoi_contact", np.zeros(intent_count, np.bool_)),
+                            device=device,
+                            dtype=torch.bool,
                         ),
                         "label_source": str(source["label_source"]) if "label_source" in source else "",
                         "label_sha256": str(source["label_sha256"]) if "label_sha256" in source else "",
+                        "fixed_intent": {
+                            name: source[name].copy() for name in source.files if name.startswith("fixed_intent_")
+                        },
                     }
                 )
             self.paths.append(str(path))
@@ -407,10 +467,11 @@ class ObjectReferenceLibrary:
         )
         self.affordances = padded("affordance", affordance_maximum)
         self.affordance_anchors = padded("affordance_anchor", affordance_maximum)
+        self.affordance_radii = padded("affordance_radius", affordance_maximum)
         self.affordance_confidence = padded("affordance_confidence", affordance_maximum)
         self.affordance_valid = padded("affordance_valid", affordance_maximum)
         if not use_affordance:
-            for value in (self.affordances, self.affordance_anchors, self.affordance_confidence, self.affordance_valid):
+            for value in (self.affordances, self.affordance_anchors, self.affordance_radii, self.affordance_confidence, self.affordance_valid):
                 value.zero_()
         def tangents(data):
             value = torch.zeros_like(data)
@@ -438,6 +499,54 @@ class ObjectReferenceLibrary:
         )
         self.cache_root = Path(cache)
         self.surface_points = torch.as_tensor(np.load(obj / "points.npy"), device=device)
+        self.surface_normals = torch.as_tensor(np.load(obj / "normals.npy"), device=device)
+        # Static intersection is computed on original HOI frames, before resampling.
+        self.fixed_intents = []
+        for clip in self.clips:
+            intent = clip["fixed_intent"]
+            current = int(intent.get("fixed_intent_version", -1)) == INTENT_VERSION
+            valid = current and bool(intent.get("fixed_intent_valid", False)) and use_affordance
+            if require_fixed_intent and not valid:
+                raise ValueError(
+                    f"missing/empty HOI contact-to-carry intersection: {clip['source_id']}; "
+                    "run prepare-affordance and prepare with the endpoint configuration"
+                )
+            if not valid:
+                intent = dict(
+                    fixed_intent_anchor=np.zeros((5, 3), np.float32),
+                    fixed_intent_normal=np.zeros((5, 3), np.float32),
+                    fixed_intent_radius=np.zeros(5, np.float32),
+                    fixed_intent_confidence=np.zeros(5, np.float32),
+                    fixed_intent_source_time=np.full(2, -1, np.float64),
+                    fixed_intent_source_frames=np.full(2, -1, np.int32),
+                    fixed_intent_constraint_count=np.zeros(5, np.int32),
+                    fixed_intent_surface_count=np.zeros(5, np.int32),
+                )
+            for name, shape in (("anchor", (5, 3)), ("normal", (5, 3)),
+                                ("radius", (5,)), ("confidence", (5,))):
+                value = intent["fixed_intent_" + name]
+                if value.shape != shape or not np.isfinite(value).all():
+                    raise ValueError(f"invalid fixed HOI intersection {name}: {clip['source_id']}")
+            confidence = intent["fixed_intent_confidence"]
+            if valid and confidence.max() < 0.05:
+                raise ValueError(f"HOI intersection has no valid contact region: {clip['source_id']}")
+            self.fixed_intents.append(intent)
+        for name in ("anchor", "normal", "radius", "confidence", "source_time", "source_frames",
+                     "constraint_count", "surface_count"):
+            value = np.stack([x["fixed_intent_" + name] for x in self.fixed_intents])
+            setattr(self, "fixed_intent_" + name, torch.as_tensor(value, device=device))
+        self.fixed_intent_score = self.fixed_intent_confidence.amax(-1)
+        manifest = Path(cache) / "split_manifest.json"
+        if manifest.exists():
+            splits = json.loads(manifest.read_text())["splits"]
+            all_sources = [source for values in splits.values() for source in values]
+            if len(set(all_sources)) != len(all_sources):
+                raise ValueError("source leakage/duplicates in object-reference split manifest")
+            actual = {c["source_id"] for c in self.clips}
+            if not actual.issubset(set(splits[split])):
+                raise ValueError(f"reference source identity is outside manifest split {split}")
+            if require_fixed_intent and actual != set(splits[split]):
+                raise ValueError(f"endpoint split {split} is incomplete; inspect prepare reports")
 
     def at(self, ids, seconds):
         """Batched C1 quaternion Hermite spline with quiet constant endpoint extension."""
@@ -537,7 +646,6 @@ class ObjectReferenceLibrary:
         )
 
     def goals(self, state, ids, task, future=(0.0, 0.1, 0.2, 0.4)):
-        from ..models import state as st
         from ..rotations import apply, conj, mul, rot6d
 
         offsets = state.new_tensor(future)
@@ -580,6 +688,34 @@ class ObjectReferenceLibrary:
             ),
             -1,
         )
+
+    def endpoint_goals(self, state, ids, task, future=(0.0, 0.1, 0.2, 0.4)):
+        """Morphology-independent object path and one fixed HOI contact frame."""
+        from ..rotations import apply, conj, mul, rot6d
+
+        offsets = state.new_tensor(future)
+        # Show the planned object motion even before lifting, so the learned
+        # contact strategy can depend on the upcoming task. Reward clock stays gated.
+        goal_task = task.clone()
+        goal_task[..., 9] = 1
+        ref = self.reference(
+            ids[:, None].expand(-1, len(future)),
+            goal_task[:, None].expand(-1, len(future), -1),
+            offsets[None],
+        )
+        inv = conj(state[:, st.OQ])[:, None].expand(-1, len(future), -1)
+        position = apply(inv, ref["position"] - state[:, None, st.OP])
+        rotation = rot6d(mul(inv, ref["quaternion"]))
+        linear = apply(inv, ref["linear_velocity"])
+        angular = apply(inv, ref["angular_velocity"])
+        path = torch.cat((position, rotation, linear, angular), -1)
+        intent = torch.cat((
+            self.fixed_intent_anchor[ids].flatten(-2),
+            self.fixed_intent_normal[ids].flatten(-2),
+            self.fixed_intent_radius[ids],
+            self.fixed_intent_confidence[ids],
+        ), -1)
+        return torch.cat((path, intent[:, None].expand(-1, len(future), -1)), -1)
 
     def sample(self, count):
         return torch.randint(len(self.clips), (count,), device=self.device)
