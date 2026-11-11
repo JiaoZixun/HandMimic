@@ -2,7 +2,8 @@
 
 import torch
 from .models import state as st
-from .models.endpoint_policy import endpoint_observation
+from .models.endpoint_policy import endpoint_observation, intent_edge_distance
+from .rewards import physical_grasp_terms
 from .object_task import (
     ANCHOR_P,
     ANCHOR_Q,
@@ -51,8 +52,12 @@ def update_endpoint_task(state, task, bearing, library, ids, dt=0.02, certify_se
     object cannot collect overlapping future waypoints as the reference clock
     advances. Zero-motion reference segments require their scheduled hold time.
     """
-    duration = bearing * (task[..., DURATION] + dt)
-    certified = bearing * smoothstep((duration - certify_seconds + dt) / dt)
+    # Windowed evidence: an exponential mean with time constant certify_seconds.
+    # Strength and duration are decoupled; a steady soft b=0.8 reaches 0.8 instead
+    # of stalling below a duration threshold as the old D'=b(D+dt) recursion did.
+    rate = min(1.0, dt / max(certify_seconds, dt))
+    duration = task[..., DURATION] + rate * (bearing - task[..., DURATION])
+    certified = bearing * smoothstep((duration - 0.6) / 0.2)
     latch = task[..., LATCH] + (1 - task[..., LATCH]) * certified
     elapsed = task[..., ELAPSED] + dt
     tau = (task[..., TAU] + dt * latch).minimum((library.lengths[ids] - 1) * library.dt)
@@ -83,10 +88,13 @@ def update_endpoint_task(state, task, bearing, library, ids, dt=0.02, certify_se
     alpha_p = ((state[..., st.OP] - start_p) * segment_p).sum(-1) / p2.clamp_min(1e-8)
     alpha_r = (actual_r * segment_r).sum(-1) / r2.clamp_min(1e-8)
     alpha_p, alpha_r = alpha_p.clamp(0, 1), alpha_r.clamp(0, 1)
-    alpha = torch.minimum(
-        torch.where(moving_p, alpha_p, torch.ones_like(alpha_p)),
-        torch.where(moving_r, alpha_r, torch.ones_like(alpha_r)),
-    )
+    # Magnitude-weighted joint progress: translate-then-rotate inside one segment
+    # advances instead of being pinned to the slower component by a minimum.
+    w_p = p2.sqrt() / 0.05 * moving_p
+    w_r = r2.sqrt() / 0.5 * moving_r
+    w_sum = (w_p + w_r).clamp_min(1e-8)
+    alpha = torch.where(moving_p | moving_r, (w_p * alpha_p + w_r * alpha_r) / w_sum,
+                        torch.ones_like(alpha_p))
     expected_p = start_p + alpha[..., None] * segment_p
     expected_q = mul(start_q, exp(alpha[..., None] * segment_r))
     corridor = ((state[..., st.OP] - expected_p).norm(dim=-1) <= 0.035) & (
@@ -108,11 +116,11 @@ def update_endpoint_task(state, task, bearing, library, ids, dt=0.02, certify_se
     # Jumping ahead then waiting cannot complete successive overlapping segments.
     dp = ((state[..., st.OP] - task[..., PREVIOUS_P]) * segment_p).sum(-1) / p2.clamp_min(1e-10)
     dr = ((actual_r - previous_r) * segment_r).sum(-1) / r2.clamp_min(1e-8)
-    delta = torch.minimum(
-        torch.where(moving_p, dp, torch.ones_like(dp)),
-        torch.where(moving_r, dr, torch.ones_like(dr)),
-    ).clamp_min(0)
+    delta = ((w_p * dp + w_r * dr) / w_sum).clamp_min(0)
     candidate = torch.minimum(alpha, previous[row, k] + delta)
+    # Lift-off displacement made before the hard certificate (clearance threshold)
+    # is kept: on the first segment the projection from the rest anchor is used.
+    candidate = torch.where(k == 0, alpha, candidate)
     candidate = torch.where(zero_segment, scheduled_hold.to(state.dtype), candidate)
     evidence = smoothstep((bearing - 0.1) / 0.4)
     candidate = torch.where(
@@ -158,10 +166,23 @@ def update_endpoint_task(state, task, bearing, library, ids, dt=0.02, certify_se
     )
 
 
+def _smooth_linear(d, scale=0.02):
+    return torch.sqrt(d.square() + scale**2) - scale
+
+
 class EndpointRewards(ObjectRewards):
-    """Object trajectory reward conditioned on a static HOI patch intersection."""
+    """Approach -> effective contact -> tracking, on the fixed HOI intent regions.
+
+    * Approach uses the confidence-weighted fingertip distance to the intent
+      region *boundary* with a near-linear kernel, so the far field keeps a
+      gradient and the hand is not rewarded for touching arbitrary surface.
+    * There is no time-gated "press harder" cost. Load is only rewarded through
+      physical effect (hand support, table unloading) and low-speed in-region
+      contact; off-intent contact, impact and pre-grasp object drift are costed.
+    """
 
     require_opposition = False
+    REACH_RANGE = 0.6
 
     def __init__(self, cfg, library):
         super().__init__(cfg, library)
@@ -170,20 +191,100 @@ class EndpointRewards(ObjectRewards):
         if (library.fixed_intent_confidence.amax(-1) < 0.05).any():
             raise ValueError("every endpoint-task clip needs at least one valid HOI contact region")
 
+    def _intent(self, ids):
+        lib = self.library
+        return torch.cat((lib.fixed_intent_anchor[ids].flatten(-2), lib.fixed_intent_normal[ids].flatten(-2),
+                          lib.fixed_intent_radius[ids], lib.fixed_intent_confidence[ids]), -1)
+
+    def _tips(self, state, local):
+        points = local["points"][..., :5, :]
+        return apply(conj(state[..., st.OQ])[..., None, :].expand(*points.shape[:-1], 4),
+                     points - state[..., None, st.OP])
+
+    def intent_terms(self, state, ids, local):
+        intent = self._intent(ids)
+        distance, edge = intent_edge_distance(self._tips(state, local), intent)
+        confidence = intent[..., 35:40].clamp_min(0) * (intent[..., 35:40] > 0.05)
+        weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
+        return distance, edge, weights
+
+    def reach(self, state, geometry, local=None, ids=None):
+        if ids is None:
+            return super().reach(state, geometry, local)
+        local = self.geometry.local(state, geometry) if local is None else local
+        distance, _, _ = self.intent_terms(state, ids, local)
+        score = 1 - _smooth_linear(distance) / _smooth_linear(distance.new_tensor(self.REACH_RANGE))
+        return score.clamp(0, 1), distance
+
     def affordance_match(self, state, task, ids, geometry, local=None):
         local = self.geometry.local(state, geometry) if local is None else local
-        points = apply(
-            conj(state[..., st.OQ])[..., None, :].expand(*local["points"].shape[:-1], 4),
-            local["points"] - state[..., None, st.OP],
-        )
-        # Score measured fingertips, not predicted endpoint actions or palm probes.
-        probes = points[..., :5, :]
-        anchors = self.library.fixed_intent_anchor[ids]
-        radii = self.library.fixed_intent_radius[ids]
-        confidence = self.library.fixed_intent_confidence[ids]
-        d2 = (probes - anchors).square().sum(-1)
-        # Rational tails retain an approach gradient far outside the contact band.
-        per_finger = 1 / (1 + d2 / (radii.square() + 0.025**2))
-        score = (per_finger * confidence).sum(-1) / confidence.sum(-1).clamp_min(1e-6)
-        valid = (confidence.amax(-1) > 0.05).to(state.dtype)
+        _, edge, weights = self.intent_terms(state, ids, local)
+        score = (weights * torch.exp(-(edge / 0.01).square())).sum(-1)
+        valid = (weights.sum(-1) > 0).to(state.dtype)
         return score * valid, valid
+
+    def contact_split(self, state, ids, info, local):
+        """In-region (low-speed) and off-region hand load, normalised by weight."""
+        _, edge, weights = self.intent_terms(state, ids, local)
+        weight = info["weight"].clamp_min(0.01)
+        load = info["normal_load"][..., :5].clamp_min(0) / weight[..., None]
+        inside = 1 - smoothstep((edge - 0.008) / 0.012)
+        speed = info.get("normal_speed", torch.zeros_like(info["normal_load"]))[..., :5]
+        gentle = 1 - smoothstep((speed - 0.10) / 0.20)
+        good = (weights.gt(0) * inside * gentle * smoothstep(load / 0.15)).sum(-1) / weights.gt(0).sum(-1).clamp_min(1)
+        off = ((1 - inside) * load).sum(-1)
+        palm = info["normal_load"][..., 5].clamp_min(0) / weight
+        impact = (smoothstep(load / 0.05) * torch.relu(speed - 0.15)).sum(-1)
+        return good, off, palm, impact
+
+    def potential(self, state, task, ids, geometry, info, local=None):
+        local = self.geometry.local(state, geometry) if local is None else local
+        reach, _ = self.reach(state, geometry, local, ids)
+        affordance, affordance_valid = self.affordance_match(state, task, ids, geometry, local)
+        good, _, _, _ = self.contact_split(state, ids, info, local)
+        physical = physical_grasp_terms(info)
+        bearing = self.bearing(info)
+        support = (0.35 * physical["hand_support"]
+                   + 0.30 * torch.minimum(physical["hand_support"], physical["unload"])
+                   + 0.35 * bearing)
+        progress = task[..., MARKS].sum(-1) / self.library.landmark_valid[ids].sum(-1).clamp_min(1)
+        hold = smoothstep(task[..., FINAL_HOLD] / self.cfg.hold_seconds)
+        phi = 1.0 * reach + 0.5 * affordance + 0.3 * good + support + 1.2 * progress + 0.7 * hold
+        return phi, dict(reach=reach, opposition=torch.zeros_like(reach), bearing=bearing,
+                         affordance=affordance, affordance_valid=affordance_valid,
+                         intent_contact=good, support=support, path=progress,
+                         hold=task[..., FINAL_HOLD])
+
+    def cost(self, state, before, action, task, ids, geometry, info, local=None):
+        local = self.geometry.local(state, geometry) if local is None else local
+        _, distance = self.reach(state, geometry, local, ids)
+        _, off, palm, impact = self.contact_split(state, ids, info, local)
+        ref = self.library.reference(ids, task)
+        pos = (state[..., st.OP] - ref["position"]).square().sum(-1)
+        angle = log(mul(conj(ref["quaternion"]), state[..., st.OQ]))
+        path = pos / (pos + 0.03**2) + 0.25 * (1 - torch.cos(angle.norm(dim=-1)))
+        b = self.bearing(info)
+        latch = task[..., LATCH]
+        drift = ((state[..., st.OP] - task[..., ANCHOR_P]).square().sum(-1) + 1e-8).sqrt()
+        tilt = log(mul(conj(task[..., ANCHOR_Q]), state[..., st.OQ])).norm(dim=-1)
+        # Pre-grasp: moving the object without support is a push/roll, not progress.
+        pre = (1 - latch) * (1 - b)
+        disturbance = pre * (0.25 * smoothstep(drift / 0.05) + 0.15 * smoothstep(tilt / 0.5))
+        contact_cost = (0.15 * smoothstep(off / 0.3) + 0.05 * pre * smoothstep(palm / 0.5)
+                        + 0.2 * torch.tanh(impact / 0.3))
+        raw = (0.02 + disturbance + contact_cost
+               + latch * (0.18 * (1 - b) + 0.15 * path)
+               + 0.03 * (action - before[..., st.PA]).square().mean(-1))
+        ordinary = 0.5 * self.cfg.dt * torch.tanh(raw / 0.5)
+        weight = info["weight"].clamp_min(0.01)
+        peak = info.get("peak_load", info["normal_load"])[..., :6].amax(-1) / weight
+        safety = (0.1 * torch.relu(peak - 3).square() + 10 * info["penetration"]
+                  + 0.05 * info.get("hand_table", torch.zeros_like(b)) / weight) * self.cfg.dt
+        return ordinary + safety, path, dict(
+            reach_cost=distance, affordance_valid=self._intent(ids)[..., 35:40].amax(-1).gt(0.05).float(),
+            off_intent_load=off, palm_load_ratio=palm, impact_speed=impact,
+            pregrasp_disturbance=disturbance, object_drift=drift,
+            hand_load_ratio=info["normal_load"][..., :6].sum(-1) / weight,
+            upward_impulse_ratio=info["impulse"][..., :6, 2].sum(-1) / (weight * self.cfg.dt),
+            table_impulse_ratio=info["impulse"][..., 6, 2] / (weight * self.cfg.dt),
+        )

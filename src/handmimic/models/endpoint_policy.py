@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from .world_model import mlp
 from ..models import state as st
 from ..robot import JOINT_NAMES, InspireKinematics
-from ..rotations import apply, conj, exp, log, mul, normalize, rot6d
+from ..rotations import apply, conj, exp, log, matrix, mul, normalize, rot6d
 
 ENDPOINT_DIM = 24  # five fingertip positions + palm position + palm 6D orientation
 INTENT_DIM = 40  # five anchors, five normals, five radii and five confidence values
@@ -109,8 +109,144 @@ def smooth_targets(state, targets, alpha=0.2):
     return torch.cat((position, rotation, drives), -1)
 
 
+APPROACH_STANDOFF = 0.04  # pre-contact clearance along the intent normal while far
+NEAR_OUTER, NEAR_INNER = 0.06, 0.015  # edge distance where approach hands over to contact
+TIP_STEP, PALM_STEP = 0.03, 0.04  # bounded geometric bias per control step (object frame)
+WRIST_STEP = (0.010, 0.003)  # executed wrist target speed far/near: 0.5 / 0.15 m/s
+WRIST_TURN = (0.05, 0.03)  # rad per control step far/near
+DRIVE_STEP = 0.06  # rad per control step for each drive target
+OPEN_DRIVE = 0.15  # far-field drive ceiling as a fraction of the closing range
+
+
+def _clip_norm(value, limit):
+    norm = value.norm(dim=-1, keepdim=True)
+    return value * (limit / norm.clamp_min(1e-9)).clamp(max=1)
+
+
+def intent_edge_distance(tips, intent):
+    """Confidence-weighted fingertip distance to the fixed intent-region boundary.
+
+    ``tips`` are object-frame fingertips (..., 5, 3); ``intent`` is the 40D fixed
+    region block (anchors, normals, radii, confidence). Returns (distance, per_finger).
+    """
+    anchors = intent[..., :15].reshape(*intent.shape[:-1], 5, 3)
+    radius = intent[..., 30:35]
+    confidence = intent[..., 35:40].clamp_min(0) * (intent[..., 35:40] > 0.05)
+    edge = (tips - anchors).norm(dim=-1) - radius
+    edge = torch.nn.functional.softplus(edge / 0.004) * 0.004
+    weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
+    return (weights * edge).sum(-1), edge
+
+
+PALM_OFFSET = 0.08  # palm-centre distance from the weighted intent centre at contact
+MIN_UP = 0.45  # approach direction never points below this world-up component
+
+
+def palm_approach_axis(intent, up=None):
+    """Weighted intent centre and outward approach direction in the object frame.
+
+    ``up`` is world +z expressed in the object frame. When given, the direction is
+    lifted so the palm never approaches from below the object (through the table).
+    """
+    anchors = intent[..., :15].reshape(*intent.shape[:-1], 5, 3)
+    normals = F.normalize(intent[..., 15:30].reshape(*intent.shape[:-1], 5, 3), dim=-1, eps=1e-6)
+    confidence = intent[..., 35:40].clamp_min(0) * (intent[..., 35:40] > 0.05)
+    weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
+    center = (weights[..., None] * anchors).sum(-2)
+    averaged = (weights[..., None] * normals).sum(-2)
+    # Opposing regions cancel their normals; fall back to the radial direction.
+    radial = F.normalize(center, dim=-1, eps=1e-6)
+    direction = torch.where(averaged.norm(dim=-1, keepdim=True) > 0.3,
+                            F.normalize(averaged, dim=-1, eps=1e-6), radial)
+    if up is not None:
+        lift = (MIN_UP - (direction * up).sum(-1, keepdim=True)).clamp_min(0)
+        direction = F.normalize(direction + lift * up, dim=-1, eps=1e-6)
+    return center, direction
+
+
+def object_up(history_last):
+    """World +z in the object frame from the observed object rotation (6D, cols)."""
+    rotation = _rotation_from_6d(history_last[..., 30:36])
+    return rotation[..., 2, :]
+
+
+def approach_gate(history_last, goals):
+    """1 inside the contact band, 0 in the far field; shared by Actor and executor.
+
+    Opens when fingertips reach the intent band, or when the palm has reached the
+    pre-contact standoff pose (so closing can begin even before tips are inside).
+    """
+    intent = goals[:, 0, 15:]
+    distance, _ = intent_edge_distance(history_last[..., :15].reshape(-1, 5, 3), intent)
+    tip_gate = smoothstep_local((NEAR_OUTER - distance) / (NEAR_OUTER - NEAR_INNER))
+    center, direction = palm_approach_axis(intent, object_up(history_last))
+    standoff = center + direction * (PALM_OFFSET + APPROACH_STANDOFF)
+    palm_error = (history_last[..., 15:18] - standoff).norm(dim=-1)
+    # rot6d is row-major (3x2); take the true palm x column.
+    palm_x = _rotation_from_6d(history_last[..., 18:24])[..., 0]
+    facing = (palm_x * direction).sum(-1)
+    palm_gate = smoothstep_local((0.05 - palm_error) / 0.03) * smoothstep_local((facing - 0.7) / 0.2)
+    return torch.maximum(tip_gate, palm_gate), distance
+
+
+def smoothstep_local(x):
+    x = x.clamp(0, 1)
+    return x.square() * (3 - 2 * x)
+
+
+def limit_targets(state, targets, near):
+    """Unified execution layer: bound the commanded change from the stored PD target.
+
+    Used by real collection, evaluation, interventions and WM imagination, so an
+    approach cannot be faster in imagination than in physics. Near the intent the
+    wrist slows down so first contact is low-impact; fingers keep a fixed rate.
+    """
+    near = near[..., None]
+    lin = WRIST_STEP[0] + (WRIST_STEP[1] - WRIST_STEP[0]) * near
+    turn = WRIST_TURN[0] + (WRIST_TURN[1] - WRIST_TURN[0]) * near
+    position = state[..., st.TP] + _clip_norm(targets[..., :3] - state[..., st.TP], lin)
+    delta = log(mul(conj(state[..., st.TQ]), targets[..., 3:7]))
+    rotation = normalize(mul(state[..., st.TQ], exp(_clip_norm(delta, turn))))
+    drives = state[..., st.TJ] + (targets[..., 7:13] - state[..., st.TJ]).clamp(-DRIVE_STEP, DRIVE_STEP)
+    return torch.cat((position, rotation, drives), -1)
+
+
+def endpoint_probe(state, goals, scale=1.0):
+    """Per-step endpoint offsets for a persistent near-field exploration branch.
+
+    Branch types: squeeze (tips into their regions), release (out along normals),
+    lift (all endpoints up in the world frame), shear (random tangent). Offsets are
+    object-frame metres per control step and are bounded by the execution limiter.
+    """
+    n = len(state)
+    intent = goals[:, 0, 15:]
+    normals = F.normalize(intent[:, 15:30].reshape(-1, 5, 3), dim=-1, eps=1e-6)
+    up = apply(conj(state[:, st.OQ]), state.new_tensor((0.0, 0.0, 1.0)).expand(n, 3))
+    kind = torch.randint(4, (n,), device=state.device)
+    magnitude = scale * (0.004 + 0.008 * torch.rand(n, 1, 1, device=state.device))
+    tips = torch.zeros(n, 5, 3, device=state.device)
+    palm = torch.zeros(n, 3, device=state.device)
+    tips = torch.where((kind == 0)[:, None, None], -normals * magnitude, tips)
+    tips = torch.where((kind == 1)[:, None, None], normals * magnitude, tips)
+    lift = up[:, None, :] * magnitude
+    tips = torch.where((kind == 2)[:, None, None], lift - 0.3 * normals * magnitude, tips)
+    palm = torch.where((kind == 2)[:, None], lift[:, 0], palm)
+    shear = F.normalize(torch.randn(n, 3, device=state.device), dim=-1)[:, None] * magnitude
+    tips = torch.where((kind == 3)[:, None, None], shear.expand(-1, 5, -1), tips)
+    palm = torch.where((kind == 3)[:, None], shear[:, 0], palm)
+    return torch.cat((tips.flatten(-2), palm, state.new_zeros(n, 6)), -1)
+
+
 class EndpointActor(nn.Module):
-    """Shared object-conditioned policy whose action is a 24D set of endpoint targets."""
+    """Shared object-conditioned policy whose action is a 24D set of endpoint targets.
+
+    The nominal endpoint is the *current* endpoint plus a bounded geometric
+    approach bias toward a pre-contact pose outside the intent region (standoff
+    along its normal). The standoff vanishes inside the contact band, so the
+    policy residual decides closing, squeezing and searching. With a zero
+    residual the hand therefore approaches and stops at the surface instead of
+    being commanded into the object from the first step.
+    """
 
     def __init__(self, hidden=512, history=3, future=4):
         super().__init__()
@@ -122,25 +258,43 @@ class EndpointActor(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
+    def nominal(self, history, goals):
+        intent = goals[:, 0, 15:]
+        anchors = intent[:, :15].reshape(-1, 5, 3)
+        normals = F.normalize(intent[:, 15:30].reshape(-1, 5, 3), dim=-1, eps=1e-6)
+        valid = intent[:, 35:40] > 0.05
+        last = history[:, -1]
+        current_tips = last[:, :15].reshape(-1, 5, 3)
+        current_palm = last[:, 15:18]
+        near, _ = approach_gate(last, goals)
+        standoff = APPROACH_STANDOFF * (1 - near)[:, None, None]
+        desired = anchors + normals * standoff
+        tips = current_tips + _clip_norm(desired - current_tips, TIP_STEP)
+        tips = torch.where(valid[..., None], tips, current_tips)
+        center, direction = palm_approach_axis(intent, object_up(last))
+        palm_goal = center + direction * (PALM_OFFSET + APPROACH_STANDOFF * (1 - near)[:, None])
+        palm = current_palm + _clip_norm(palm_goal - current_palm, PALM_STEP)
+        # Turn the palm's outward x axis toward the approach direction so the
+        # closing side faces the intent; roll about x is left to the residual.
+        rotation = _rotation_from_6d(last[:, 18:24])
+        x_now = rotation[..., 0]
+        axis = torch.linalg.cross(x_now, direction)
+        sin = axis.norm(dim=-1, keepdim=True)
+        cos = (x_now * direction).sum(-1, keepdim=True)
+        angle = torch.atan2(sin, cos).clamp(max=WRIST_TURN[0])
+        step = F.normalize(axis, dim=-1, eps=1e-9) * angle
+        turned = matrix(exp(step)) @ rotation
+        palm_rotation = turned[..., :, :2].reshape(-1, 6)
+        return tips, palm, near, palm_rotation
+
     def forward(self, history, goals, geometry):
         residual = torch.tanh(
             self.net(torch.cat((history.flatten(-2), goals.flatten(-2), self.shape(geometry)), -1))
         )
-        intent = goals[:, 0, 15:]
-        anchors = intent[:, :15].reshape(-1, 5, 3)
-        normals = F.normalize(intent[:, 15:30].reshape(-1, 5, 3), dim=-1, eps=1e-6)
-        confidence = intent[:, 35:40].clamp_min(0)
-        current_tips = history[:, -1, :15].reshape(-1, 5, 3)
-        weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
-        center = (weights[..., None] * anchors).sum(-2)
-        normal = F.normalize((weights[..., None] * normals).sum(-2), dim=-1, eps=1e-6)
-        # Intent guides placement; the actor must still be able to open, search
-        # and change grip pressure outside a potentially tiny intersection.
-        finger_residual = residual[:, :15].reshape(-1, 5, 3) * 0.12
-        fingertips = anchors + finger_residual
-        fingertips = torch.where((confidence > 0.05)[..., None], fingertips, current_tips)
-        palm = center + normal * 0.10 + residual[:, 15:18] * 0.20
-        palm_rotation = _rotation_from_6d(history[:, -1, 18:24] + residual[:, 18:24] * 2)
+        tips, palm, _, nominal_rotation = self.nominal(history, goals)
+        fingertips = tips + residual[:, :15].reshape(-1, 5, 3) * 0.06
+        palm = palm + residual[:, 15:18] * 0.10
+        palm_rotation = _rotation_from_6d(nominal_rotation + residual[:, 18:24] * 2)
         palm_rotation = palm_rotation[..., :, :2].reshape(-1, 6)
         return torch.cat((fingertips.flatten(-2), palm, palm_rotation), -1)
 
@@ -181,10 +335,38 @@ class EndpointPolicy(nn.Module):
         self.shared = EndpointActor(hidden, history, future)
         self.adapter = InspireQposAdapter(adapter_hidden)
 
+    def execute(self, state, endpoints, history, goals):
+        """Endpoint command -> adapter -> approach bias -> smoothing -> rate limit -> PD targets.
+
+        b_approach: far from the intent, the wrist target follows the commanded
+        palm displacement directly (object frame -> world), so approach does not
+        depend on a learned IK that may undershoot. The blend hands control to the
+        adapter inside the contact band. Far from the object the drive targets are
+        capped near open, so the hand arrives open instead of pre-closed.
+        """
+        near, _ = approach_gate(history[:, -1], goals)
+        raw = self.adapter(state, endpoints)
+        palm_now = history[:, -1, 15:18]
+        bias = apply(state[..., st.OQ], endpoints[..., 15:18] - palm_now)
+        far = (1 - near)[..., None]
+        wrist = far * (state[..., st.TP] + bias) + (1 - far) * raw[..., :3]
+        # Far-field wrist rotation follows the commanded palm rotation change.
+        now = _quaternion_from_matrix(_rotation_from_6d(history[:, -1, 18:24]))
+        command = _quaternion_from_matrix(_rotation_from_6d(endpoints[..., 18:24]))
+        local_delta = mul(command, conj(now))
+        world_delta = mul(mul(state[..., st.OQ], local_delta), conj(state[..., st.OQ]))
+        biased_q = normalize(mul(world_delta, state[..., st.TQ]))
+        blend = log(mul(conj(biased_q), raw[..., 3:7]))
+        wrist_q = normalize(mul(biased_q, exp(near[..., None] * blend)))
+        upper = raw.new_tensor(DRIVE_UPPER)
+        drives = torch.minimum(raw[..., 7:13], upper * (OPEN_DRIVE + (1 - OPEN_DRIVE) * near[..., None]))
+        targets = torch.cat((wrist, wrist_q, drives), -1)
+        targets = limit_targets(state, smooth_targets(state, targets), near)
+        return targets_to_action(state, targets), targets
+
     def forward(self, history, goals, geometry, state):
         endpoints = self.shared(history, goals, geometry)
-        targets = smooth_targets(state, self.adapter(state, endpoints))
-        action = targets_to_action(state, targets)
+        action, targets = self.execute(state, endpoints, history, goals)
         return action, targets, endpoints
 
     def act(self, history, goals, geometry, state):
@@ -208,7 +390,7 @@ class EndpointCritic(nn.Module):
         return value.squeeze(-1)
 
 
-def initialize_inspire_adapter(adapter, device, samples=4096, steps=128, seed=1729):
+def initialize_inspire_adapter(adapter, device, samples=16384, steps=1500, seed=1729):
     """Supervise the small inverse map using reachable configurations generated by Inspire FK."""
     generator = torch.Generator(device=device).manual_seed(seed)
     fk = adapter.fk

@@ -10,6 +10,10 @@ from ..robot import DRIVE_JOINTS, JOINT_NAMES
 from ..rotations import apply, conj, log, mul
 
 
+TABLE_TORSION = 0.005  # m
+TABLE_ROLLING = 0.002  # m
+
+
 class HandObjectEnv:
     """A bucket has one collision mesh; many worlds/clips share its object identity.
 
@@ -35,6 +39,15 @@ class HandObjectEnv:
         self.control_graph = None
         self.model = mujoco.MjModel.from_xml_path(str(Path(scene).resolve()))
         self.model.opt.timestep = dt / substeps
+        # The generated scene uses condim=3 everywhere, which has no rolling or
+        # torsional resistance: a can lying on its side never comes to rest. Give
+        # only the table contacts (object-table, hand-table) condim 6 with small
+        # torsional/rolling friction; MuJoCo uses the max condim/friction of the
+        # pair, so hand-object contacts are unchanged.
+        table = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "table")
+        if table >= 0:
+            self.model.geom_condim[table] = 6
+            self.model.geom_friction[table, 1:] = (TABLE_TORSION, TABLE_ROLLING)
         self.root = self.model.body("base").id
         self.obj = self.model.body("object").id
         self.jq = [self.model.jnt_qposadr[self.model.joint(j).id] for j in JOINT_NAMES]

@@ -19,7 +19,7 @@ from .rewards import failure
 from .endpoint_task import (
     ENDPOINT_TASK_DIM, endpoint_features, initial_endpoint_task, update_endpoint_task,
 )
-from .models.endpoint_policy import targets_to_action, smooth_targets
+from .models.endpoint_policy import approach_gate, endpoint_probe
 
 
 def empty_info(state, context, dt):
@@ -64,10 +64,22 @@ def reset_banks(cfg, library):
             action = torch.zeros(1, 12)
             action[:, 6:] = -1
             env.reset(initial)
-            for _ in range(25):
+            # Lying cans keep rolling after a short settle; wait for a real rest:
+            # object displacement < 0.5 mm over 0.2 s (at most 6 s). Speed alone is
+            # not used because resting contacts keep a few mm/s of solver jitter.
+            still, window = 0, []
+            for _ in range(300):
                 settled, info = env.step(action)
+                window = (window + [settled[0, st.OP].clone()])[-10:]
+                still = len(window) == 10 and float((window[-1] - window[0]).norm()) < 5e-4
+                if still:
+                    break
             if not info["valid"].all() or env.clearance(settled)[0] < -0.002:
                 raise ValueError("object failed tabletop settling")
+            if not still:
+                raise ValueError(f"object did not come to rest for {clip['source_id']}")
+            settled[:, st.OV] = 0
+            settled[:, st.OW] = 0
             home = settled.clone()
             if env.reset_clearance(home[0], hand_only=True) < -0.0005:
                 raise ValueError(f"generic desktop hand start is in collision for {clip['source_id']}")
@@ -106,13 +118,14 @@ class ObjectRunner:
         self.history = torch.zeros(n, cfg.history, feature_dim, device=cfg.device)
         self.snapshots = SnapshotBank(cfg.snapshot_capacity)
         self.bank, self.bank_lengths, self.bank_elapsed = reset_banks(cfg, library)
+        self.settle_bank()
         self.last_info = empty_info(st.initial_state(n, cfg.device), self.context, cfg.dt)
         self.certified = torch.zeros(n, device=cfg.device, dtype=torch.long)
         self.episodes = torch.zeros_like(self.certified)
         self.world_ids = torch.arange(n, device=cfg.device)
         self.monitor = None
         self.probe_remaining = torch.zeros(n, device=cfg.device, dtype=torch.long)
-        self.probe_delta = torch.zeros(n, 12, device=cfg.device)
+        self.probe_delta = torch.zeros(n, 24, device=cfg.device)
         self.restored_starts = torch.zeros(n, device=cfg.device, dtype=torch.bool)
         self.reset(self.world_ids)
         self.monitor = HardTaskMonitor(
@@ -125,6 +138,28 @@ class ObjectRunner:
             endpoint_progress=self.endpoint_mode,
         )
         self.episode_time = torch.zeros(n, device=cfg.device)
+
+    @torch.no_grad()
+    def settle_bank(self, seconds=3.0):
+        """Re-settle the start bank in the training backend itself.
+
+        Native and Warp MuJoCo rest a lying can at slightly different poses; a
+        native-settled start then rolls for ~1 s on Warp before the hand arrives,
+        which the pre-grasp disturbance cost would wrongly attribute to the policy.
+        """
+        count, device = len(self.bank), self.bank.device
+        zeros = torch.zeros(self.n, 12, device=device)
+        for first in range(0, count, self.n):
+            rows = torch.arange(first, min(count, first + self.n), device=device)
+            ids = torch.arange(len(rows), device=device)
+            self.env.reset(self.bank[rows, 0].clone(), ids)
+            hold = self.env.state()[:, st.TP.start:st.TJ.stop].clone()
+            for _ in range(int(seconds / self.cfg.dt)):
+                current, _ = self.env.step_targets(hold, zeros)
+            settled = current[: len(rows)].clone()
+            for part in (st.OV, st.OW, st.QD, st.WV, st.WW):
+                settled[:, part] = 0
+            self.bank[rows, 0] = settled
 
     @torch.no_grad()
     def reset(self, ids, iteration=0, clip_ids=None, home_only=False, seed=None):
@@ -216,36 +251,45 @@ class ObjectRunner:
                 noise = torch.randn_like(endpoints)
                 noise[..., :18] *= 0.005 * self.cfg.noise / 0.1
                 noise[..., 18:] *= 0.02 * self.cfg.noise / 0.1
-                endpoints = endpoints + noise
-                targets = smooth_targets(s, actor.adapter(s, endpoints))
-                action = targets_to_action(s, targets)
+                near, distance = approach_gate(self.history[:, -1], goals)
+                contact_before = self.last_info["normal_load"][:, :6].amax(-1) > 0.02 * self.last_info["weight"]
+                # Multi-step near-field branches in endpoint space (squeeze, release,
+                # lift, shear). They pass the same adapter and execution limiter, so
+                # replay stores the PD targets that were actually executed.
+                trigger = ((near > 0.5) | contact_before) & (self.probe_remaining == 0)
+                trigger &= torch.rand(self.n, device=s.device) < self.cfg.probe_probability
+                count = int(trigger.sum())
+                if count:
+                    self.probe_remaining[trigger] = torch.randint(
+                        max(1, self.cfg.probe_steps // 3), self.cfg.probe_steps + 1, (count,), device=s.device)
+                    self.probe_delta[trigger] = endpoint_probe(
+                        s[trigger], goals[trigger], self.cfg.probe_scale)
+                probing = self.probe_remaining > 0
+                endpoints = endpoints + noise + probing[:, None] * self.probe_delta
+                self.probe_remaining.sub_(1).clamp_min_(0)
+                action, targets = actor.execute(s, endpoints, self.history, goals)
+                near_flag = probing
             else:
                 action = actor(self.history, goals, self.geometry)
                 noise = self.cfg.noise * torch.randn_like(action)
                 action = torch.tanh(torch.atanh(action.clamp(-0.9999, 0.9999)) + noise)
                 targets = None
-            # Short real-physics probes are data collection, never supervised policy targets.
-            distance = reward.reach(s, self.geometry)[1]
-            contact_before = self.last_info["normal_load"][:, :6].amax(-1) > 0.02 * self.last_info["weight"]
-            trigger = ((distance < 0.06) | contact_before) & (self.probe_remaining == 0)
-            trigger &= torch.rand(self.n, device=s.device) < self.cfg.probe_probability
-            if self.endpoint_mode:
-                # Endpoint exploration is applied before the qpos adapter above;
-                # a low-level probe would desynchronize target and action memory.
-                trigger.zero_()
-            self.probe_remaining[trigger] = self.cfg.probe_steps
-            # Independent wrist and finger directions; duration starts on proximity/contact.
-            self.probe_delta[trigger] = torch.randn(int(trigger.sum()), 12, device=s.device) * 0.25
-            near = self.probe_remaining > 0
-            action = torch.where(near[:, None], (action + self.probe_delta).clamp(-1, 1), action)
-            self.probe_remaining.sub_(1).clamp_min_(0)
+                distance = reward.reach(s, self.geometry)[1]
+                contact_before = self.last_info["normal_load"][:, :6].amax(-1) > 0.02 * self.last_info["weight"]
+                trigger = ((distance < 0.06) | contact_before) & (self.probe_remaining == 0)
+                trigger &= torch.rand(self.n, device=s.device) < self.cfg.probe_probability
+                self.probe_remaining[trigger] = self.cfg.probe_steps
+                self.probe_delta[trigger, :12] = torch.randn(int(trigger.sum()), 12, device=s.device) * 0.25
+                near_flag = self.probe_remaining > 0
+                action = torch.where(near_flag[:, None], (action + self.probe_delta[:, :12]).clamp(-1, 1), action)
+                self.probe_remaining.sub_(1).clamp_min_(0)
             nxt, info = (
                 self.env.step_targets(targets, action)
                 if self.endpoint_mode
                 else self.env.step(action)
             )
             info["dt"] = self.cfg.dt
-            info["probe_type"] = near.to(s.dtype)
+            info["probe_type"] = near_flag.to(s.dtype)
             evidence = self.advance(s, nxt, info, estimator)
             failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
             hard = self.bearing(info)

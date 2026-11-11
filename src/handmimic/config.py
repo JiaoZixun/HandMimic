@@ -80,6 +80,7 @@ class Config:
     snapshot_start_probability: float = 0.50
     probe_probability: float = 0.20
     probe_steps: int = 6
+    probe_scale: float = 1.0
     gradient_every: int = 25
     response_every: int = 25
     validation_every: int = 25
@@ -88,6 +89,7 @@ class Config:
     endpoint_shared_checkpoint: str | None = None
     compile_world_model: bool = False
     compile_mode: str = "default"
+    allow_tf32: bool = True
     profiling_every: int = 10
     model_variant: str = "contact_rigid"
     reference_time_scale: float = 1.0

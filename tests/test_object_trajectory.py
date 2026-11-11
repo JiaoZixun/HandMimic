@@ -343,6 +343,7 @@ def test_endpoint_intent_match_is_fixed_and_palm_probes_do_not_replace_finger_re
     reward = EndpointRewards.__new__(EndpointRewards)
     reward.library = SimpleNamespace(
         fixed_intent_anchor=torch.zeros(1, 5, 3),
+        fixed_intent_normal=torch.tensor([[[1.0, 0.0, 0.0]] * 5]),
         fixed_intent_radius=torch.full((1, 5), 0.02),
         fixed_intent_confidence=torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0]]),
     )

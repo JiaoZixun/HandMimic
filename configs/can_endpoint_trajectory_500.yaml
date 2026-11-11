@@ -1,4 +1,6 @@
 # Static contact-to-carry HOI patch intersection, with learned contact topology.
+# v2: approach bias + standoff, unified rate-limited execution, intent-edge reach,
+# no time-gated load cost, near-field multi-step endpoint branches.
 task: endpoint_trajectory
 paths:
   cache: artifacts/object_reference_002_v3
@@ -45,8 +47,9 @@ grasp_timeout: 5.0
 bearing_loss_timeout: 0.3
 snapshot_capacity: 2048
 snapshot_start_probability: 0.5
-probe_probability: 0.0
-probe_steps: 6
+probe_probability: 0.15
+probe_steps: 24
+probe_scale: 1.0
 gradient_every: 50
 response_every: 50
 validation_every: 50
@@ -67,7 +70,9 @@ task_start_clearance: 0.012
 grasp_buffer_seconds: 0.5
 # Allow 5 s approach, the longest 5.58 s train path, and 2 s terminal hold.
 episode_seconds: 14.0
-clock_evidence: observable
+# Imagination uses the WM-predicted physical evidence with the same soft bearing
+# definition as real certification (no separate learned estimator in the loop).
+clock_evidence: physics_diagnostic
 success_reward: 15.0
 failure_cost: 8.0
 eval_trials: 3
@@ -76,5 +81,5 @@ sensor_noise: 0.0
 trajectory_training: true
 use_affordance: true
 compile_world_model: false
-run_dir: runs/can_endpoint_trajectory_002_master_chef_can_500_gpu1
+run_dir: runs/can_endpoint_approach_v2_002_master_chef_can_500_gpu1
 substeps: 4

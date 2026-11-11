@@ -68,6 +68,10 @@ def lambda_targets(reward, done, value, gamma, lam):
 class ObjectTrajectoryTrainer:
     def __init__(self, cfg):
         self.cfg = cfg
+        if getattr(cfg, "allow_tf32", True):
+            # Same-version speedup used by large SuperMimic-style MLP training.
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.endpoint_mode = cfg.task == "endpoint_trajectory"
         self.feature_fn = endpoint_features if self.endpoint_mode else features
         self.update_task_fn = update_endpoint_task if self.endpoint_mode else update_task
@@ -112,7 +116,7 @@ class ObjectTrajectoryTrainer:
         if self.endpoint_mode:
             self.actor = EndpointPolicy(cfg.hidden, cfg.history, 4).to(cfg.device)
             self.adapter_init_loss = initialize_inspire_adapter(
-                self.actor.adapter, cfg.device, samples=4096, steps=128, seed=cfg.seed + 1729
+                self.actor.adapter, cfg.device, samples=16384, steps=1500, seed=cfg.seed + 1729
             )
             self.critic = EndpointCritic(cfg.hidden, cfg.history, 4).to(cfg.device)
             if cfg.endpoint_shared_checkpoint:
@@ -131,11 +135,12 @@ class ObjectTrajectoryTrainer:
             self.critic = ObjectCritic(cfg.hidden, cfg.history, 4).to(cfg.device)
         self.target_critic = deepcopy(self.critic).eval()
         self.estimator = BearingEstimator().to(cfg.device)
-        self.ow = torch.optim.Adam(self.wm.parameters(), lr=cfg.lr_wm)
+        fused = dict(fused=True) if self.device.type == "cuda" else {}
+        self.ow = torch.optim.Adam(self.wm.parameters(), lr=cfg.lr_wm, **fused)
         self.oa = torch.optim.Adam((p for p in self.actor.parameters() if p.requires_grad),
-                                   lr=cfg.lr_actor, betas=(0.9, 0.95))
-        self.oc = torch.optim.Adam(self.critic.parameters(), lr=cfg.lr_critic)
-        self.oe = torch.optim.Adam(self.estimator.parameters(), lr=cfg.lr_wm)
+                                   lr=cfg.lr_actor, betas=(0.9, 0.95), **fused)
+        self.oc = torch.optim.Adam(self.critic.parameters(), lr=cfg.lr_critic, **fused)
+        self.oe = torch.optim.Adam(self.estimator.parameters(), lr=cfg.lr_wm, **fused)
         self.runner = ObjectRunner(cfg, self.lib, cfg.num_envs)
         self.replay = BatchedReplay(
             cfg.num_envs,
@@ -225,8 +230,8 @@ class ObjectTrajectoryTrainer:
         self.gradient_sources = None
         if self.endpoint_mode:
             with (self.run / "adapter_initialization.json").open("w") as stream:
-                json.dump(dict(method="reachable_random_Inspire_FK_supervision", samples=4096,
-                               updates=128, final_loss=self.adapter_init_loss), stream, indent=2)
+                json.dump(dict(method="reachable_random_Inspire_FK_supervision", samples=16384,
+                               updates=1500, final_loss=self.adapter_init_loss), stream, indent=2)
         coverage = Path(cfg.paths.affordance_cache) / str(cfg.object_id) / "train" / "coverage.json"
         if cfg.use_affordance and not coverage.exists():
             raise FileNotFoundError("prepare-affordance must report label coverage before training")
@@ -532,11 +537,13 @@ class ObjectTrajectoryTrainer:
             base = self.actor.shared(source["history"], self.goals(state, source["clip"], task),
                                      source["geometry"]).detach()
             perturbation = torch.zeros_like(base, requires_grad=True)
+            history = source["history"]
             objective, alive = state.new_zeros(n), state.new_ones(n)
             previous = empty_info(state, source["context"], self.cfg.dt)
             for step in range(self.cfg.response_steps):
-                targets = smooth_targets(state, self.actor.adapter(state, base + scale * perturbation))
-                action = targets_to_action(state, targets)
+                action, targets = self.actor.execute(
+                    state, base + scale * perturbation, history,
+                    self.goals(state, source["clip"], task))
                 nxt, info = self.wm.step(state, action, source["context"], source["geometry"], True, targets)
                 memory = self.update_memory(nxt, task, self.reward.bearing(info), source["clip"])
                 value, continuation, _ = self.reward.transition(
@@ -545,6 +552,7 @@ class ObjectTrajectoryTrainer:
                 objective = objective + self.cfg.gamma**step * alive * value
                 alive = alive * continuation
                 state, task, previous = nxt, memory, info
+                history = torch.cat((history[:, 1:], self.feature_fn(nxt, memory)[:, None]), 1)
             gradient = torch.autograd.grad(objective.sum(), perturbation)[0]
             norm = gradient.norm(dim=-1, keepdim=True)
             direction = gradient / norm.clamp_min(1e-8)
@@ -556,13 +564,14 @@ class ObjectTrajectoryTrainer:
             task, clip = source["task"].repeat(groups, 1), source["clip"].repeat(groups)
             geometry, context = source["geometry"].repeat(groups, 1), source["context"].repeat(groups, 1)
             endpoints = base.repeat(groups, 1)
+            history = source["history"].repeat(groups, 1, 1)
             endpoints[:n] += self.cfg.gradient_epsilon * direction * scale
             endpoints[n:2*n] -= self.cfg.gradient_epsilon * direction * scale
             total, alive = state.new_zeros(len(state)), state.new_ones(len(state))
             previous = empty_info(state, context, self.cfg.dt)
             for step in range(self.cfg.response_steps):
-                targets = smooth_targets(state, self.actor.adapter(state, endpoints))
-                action = targets_to_action(state, targets)
+                action, targets = self.actor.execute(state, endpoints, history,
+                                                     self.goals(state, clip, task))
                 nxt, info = self.response_env.step_targets(targets, action)
                 memory = self.update_memory(nxt, task, self.runner.bearing(info).float(), clip)
                 failed = failure(nxt, clearance=info["clearance"]) | ~info["valid"]
@@ -572,6 +581,7 @@ class ObjectTrajectoryTrainer:
                 total += self.cfg.gamma**step * alive * value
                 alive *= continuation
                 state, task, previous = nxt, memory, info
+                history = torch.cat((history[:, 1:], self.feature_fn(nxt, memory)[:, None]), 1)
             delta = total[:n] - total[n:2*n]
             informative = (norm[:, 0] > 1e-8) & torch.isfinite(delta) & (delta.abs() > 1e-6)
             report = dict(

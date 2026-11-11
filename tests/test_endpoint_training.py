@@ -56,6 +56,11 @@ def test_endpoint_gradients_pass_through_explicit_pd_targets_and_frozen_shared_a
     history = endpoint_features(state, task)[:, None].expand(-1, 3, -1).contiguous()
     goal = torch.zeros(2, 4, ENDPOINT_GOAL_DIM)
     goal[..., 50:55] = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])  # No thumb/opposing pair.
+    # Place the intent at the current fingertips so the contact band is active and
+    # the learned adapter (not the far-field approach bias) sets the PD targets.
+    goal[..., 15:30] = history[:, -1:, :15]
+    goal[..., 30:45] = torch.tensor([1.0, 0.0, 0.0]).repeat(5)
+    goal[..., 45:50] = 0.01
     geometry = torch.zeros(2, st.GEOMETRY_DIM)
     context = torch.zeros(2, st.CONTEXT_DIM)
     context[:, 0], context[:, 13:15] = 0.15, 0.8
@@ -107,6 +112,7 @@ def test_endpoint_reward_does_not_reward_or_require_opposing_contact():
     reward.library = SimpleNamespace(
         landmark_valid=torch.ones(1, 12),
         fixed_intent_anchor=torch.zeros(1, 5, 3),
+        fixed_intent_normal=torch.tensor([[[1.0, 0.0, 0.0]] * 5]),
         fixed_intent_radius=torch.ones(1, 5) * 0.01,
         fixed_intent_confidence=torch.tensor([[0.0, 0.0, 1.0, 0.0, 0.0]]),
     )
@@ -128,7 +134,8 @@ def test_endpoint_reward_does_not_reward_or_require_opposing_contact():
     )
     info["impulse"][:, 2, 2] = 0.02
     single, _ = reward.potential(state, task, ids, None, info, local)
-    info["normal_load"][:] = torch.tensor([0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+    # Same intent-finger load, plus an opposing thumb: opposition itself earns nothing.
+    info["normal_load"][:] = torch.tensor([0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
     info["opposed"][:] = 1
     opposing, _ = reward.potential(state, task, ids, None, info, local)
     torch.testing.assert_close(single, opposing)
