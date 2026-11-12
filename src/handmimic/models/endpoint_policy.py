@@ -428,9 +428,12 @@ class EndpointPolicy(nn.Module):
         """
         targets = self.adapter(state, endpoints)
         drive = torch.stack([self.adapter.fk.expand(targets[..., 7:])[name] for name in JOINT_NAMES], -1)
-        achieved = endpoint_observation(torch.cat((
-            targets[..., :3], targets[..., 3:7], drive, state[..., st.Q.stop:].new_zeros(
-                *targets.shape[:-1], st.STATE_DIM - st.Q.stop)), -1), self.adapter.fk)[..., :ENDPOINT_DIM]
+        # Endpoints are object-frame quantities. Keep the real object pose and replace
+        # only the wrist and joints; zero-filling the tail put the object at the origin
+        # with a degenerate quaternion, so the loss compared two different frames.
+        achieved_state = torch.cat((targets[..., :3], targets[..., 3:7], drive,
+                                    state[..., st.Q.stop:].detach()), -1)
+        achieved = endpoint_observation(achieved_state, self.adapter.fk)[..., :ENDPOINT_DIM]
         position = (achieved[..., :18] - endpoints[..., :18]).square().sum(-1)
         rotation = log(mul(conj(_quaternion_from_matrix(_rotation_from_6d(endpoints[..., 18:24]))),
                            _quaternion_from_matrix(_rotation_from_6d(achieved[..., 18:24]))))

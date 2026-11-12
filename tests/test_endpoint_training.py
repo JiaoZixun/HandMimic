@@ -148,3 +148,25 @@ def test_endpoint_config_and_checkpoint_reject_incompatible_transfer():
     check_endpoint_checkpoint(dict(version=ENDPOINT_CHECKPOINT_VERSION, schema=endpoint_metadata()))
     with pytest.raises(ValueError, match="Endpoint"):
         check_endpoint_checkpoint(dict(version=9, schema={}))
+
+
+def test_adapter_consistency_compares_endpoints_in_the_true_object_frame():
+    """Exact wrist/qpos targets must give zero FK error for any object pose.
+
+    Regression: the loss once zero-filled the object pose when rebuilding the
+    achieved state, comparing object-frame targets against an origin frame.
+    """
+    torch.manual_seed(0)
+    policy = EndpointPolicy(32, 3, 4, adapter_hidden=16)
+    state = st.initial_state(3)
+    state[:, st.OP] = torch.tensor([0.3, -0.2, 0.05])
+    state[:, st.OQ] = exp(torch.randn(3, 3))
+    state[:, st.WP] = state[:, st.OP] + 0.1 * torch.randn(3, 3)
+    state[:, st.WQ] = exp(torch.randn(3, 3))
+    endpoints = endpoint_observation(state, policy.adapter.fk)[..., :24]
+    drives = state[:, st.Q][:, st.DRIVES]
+    exact = torch.cat((state[:, st.WP], state[:, st.WQ], drives), -1)
+    policy.adapter.forward = lambda s, e: exact
+    loss, position = policy.adapter_consistency(state, endpoints)
+    assert float(position) < 1e-8
+    assert float(loss) < 1e-5
