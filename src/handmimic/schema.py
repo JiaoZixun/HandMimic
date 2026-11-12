@@ -10,7 +10,7 @@ TASK_VERSION = "event-gated-contact-intent-clock-v3"
 
 OBJECT_REFERENCE_VERSION = 107
 OBJECT_CHECKPOINT_VERSION = 9
-ENDPOINT_CHECKPOINT_VERSION = 2
+ENDPOINT_CHECKPOINT_VERSION = 3
 
 
 def object_metadata():
@@ -37,9 +37,9 @@ def check_object_checkpoint(checkpoint):
 def endpoint_metadata():
     return dict(
         reference="object_reference_v7-static-contact-to-carry-intersection-v1",
-        task="ordered-se3-weighted-progress-intent-edge-approach-v2",
-        action="object-frame-endpoints-approach-bias-rate-limited-v2",
-        adapter="inspire-fk-initialized-qpos-adapter-v1",
+        task="ordered-se3-weighted-progress-intent-edge-approach-v3",
+        action="object-frame-endpoints-retarget-guidance-v3",
+        adapter="inspire-fk-consistency-adapter-v2",
         replay=8,
         model="endpoint-conditioned-contact-rigid-v1",
         state=STATE_VERSION,

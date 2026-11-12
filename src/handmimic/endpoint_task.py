@@ -2,7 +2,10 @@
 
 import torch
 from .models import state as st
-from .models.endpoint_policy import endpoint_observation, intent_edge_distance
+from .models.endpoint_policy import (
+    endpoint_observation, intent_edge_distance, reference_guidance,
+    REF_TIP_INNER, REF_TIP_OUTER, REF_PALM_INNER, REF_PALM_OUTER,
+)
 from .rewards import physical_grasp_terms
 from .object_task import (
     ANCHOR_P,
@@ -182,7 +185,10 @@ class EndpointRewards(ObjectRewards):
     """
 
     require_opposition = False
-    REACH_RANGE = 0.6
+    # The kernel stays near-linear out past any desktop start (clips begin up to
+    # ~0.7 m away). Truncating at 0.6 m removed the return gradient once the hand
+    # was pushed past it, so an escaping policy was never pulled back.
+    REACH_RANGE = 1.5
 
     def __init__(self, cfg, library):
         super().__init__(cfg, library)
@@ -207,6 +213,18 @@ class EndpointRewards(ObjectRewards):
         confidence = intent[..., 35:40].clamp_min(0) * (intent[..., 35:40] > 0.05)
         weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
         return distance, edge, weights
+
+    def reference_tracking(self, state, ids, local, edge):
+        """Decaying match to the retargeted approach pose; zero once inside the intent band."""
+        if not hasattr(self.library, "hand_reference_at"):
+            return state.new_zeros(len(state))
+        current = endpoint_observation(state)[..., :24]
+        tips, palm, _, valid = self.library.hand_reference_at(ids, current)
+        weight = reference_guidance(edge, REF_TIP_INNER, REF_TIP_OUTER).mean(-1) * valid
+        palm_weight = reference_guidance(edge, REF_PALM_INNER, REF_PALM_OUTER).mean(-1) * valid
+        tip_error = (endpoint_observation(state)[..., :15].reshape(*state.shape[:-1], 5, 3) - tips).norm(dim=-1).mean(-1)
+        palm_error = (current[..., 15:18] - palm).norm(dim=-1)
+        return weight * torch.exp(-tip_error / 0.04) + palm_weight * torch.exp(-palm_error / 0.06)
 
     def reach(self, state, geometry, local=None, ids=None):
         if ids is None:
@@ -242,6 +260,7 @@ class EndpointRewards(ObjectRewards):
         reach, _ = self.reach(state, geometry, local, ids)
         affordance, affordance_valid = self.affordance_match(state, task, ids, geometry, local)
         good, _, _, _ = self.contact_split(state, ids, info, local)
+        _, edge, _ = self.intent_terms(state, ids, local)
         physical = physical_grasp_terms(info)
         bearing = self.bearing(info)
         support = (0.35 * physical["hand_support"]
@@ -250,10 +269,12 @@ class EndpointRewards(ObjectRewards):
         progress = task[..., MARKS].sum(-1) / self.library.landmark_valid[ids].sum(-1).clamp_min(1)
         hold = smoothstep(task[..., FINAL_HOLD] / self.cfg.hold_seconds)
         phi = 1.0 * reach + 0.5 * affordance + 0.3 * good + support + 1.2 * progress + 0.7 * hold
+        reference = self.reference_tracking(state, ids, local, edge)
+        phi = phi + 0.5 * reference
         return phi, dict(reach=reach, opposition=torch.zeros_like(reach), bearing=bearing,
                          affordance=affordance, affordance_valid=affordance_valid,
                          intent_contact=good, support=support, path=progress,
-                         hold=task[..., FINAL_HOLD])
+                         hold=task[..., FINAL_HOLD], reference_tracking=reference)
 
     def cost(self, state, before, action, task, ids, geometry, info, local=None):
         local = self.geometry.local(state, geometry) if local is None else local

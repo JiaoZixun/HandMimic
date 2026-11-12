@@ -536,6 +536,7 @@ class ObjectReferenceLibrary:
             value = np.stack([x["fixed_intent_" + name] for x in self.fixed_intents])
             setattr(self, "fixed_intent_" + name, torch.as_tensor(value, device=device))
         self.fixed_intent_score = self.fixed_intent_confidence.amax(-1)
+        self._load_hand_reference(cache, split, dt)
         manifest = Path(cache) / "split_manifest.json"
         if manifest.exists():
             splits = json.loads(manifest.read_text())["splits"]
@@ -547,6 +548,57 @@ class ObjectReferenceLibrary:
                 raise ValueError(f"reference source identity is outside manifest split {split}")
             if require_fixed_intent and actual != set(splits[split]):
                 raise ValueError(f"endpoint split {split} is incomplete; inspect prepare reports")
+
+    HAND_REFERENCE_LOOKAHEAD = 5  # control steps (0.1 s at 50 Hz) ahead of the matched frame
+
+    def _load_hand_reference(self, cache, split, dt):
+        """Object-frame pre-contact hand path from the retargeted DexYCB clip.
+
+        Uses the retargeted demonstration up to its first paired touch (grasp_frame),
+        expressed in the object frame so it follows the simulated object rather than
+        the camera frame. The retarget cache is resampled to the control rate in
+        prepare.py; a mismatch is rejected instead of silently re-timed.
+        """
+        from ..robot import InspireKinematics
+        from ..models.endpoint_policy import endpoint_observation
+
+        root = Path(cache).parent / "dexycb" / split
+        fk = InspireKinematics()
+        paths, lengths = [], []
+        for path in self.paths:
+            source = root / Path(path).name
+            frames = None
+            if source.exists():
+                with np.load(source, allow_pickle=False) as data:
+                    if abs(float(data["dt"]) - dt) > 1e-8:
+                        raise ValueError(f"retarget cache {source} is not at control dt={dt}")
+                    end = int(data["grasp_frame"]) + 1
+                    states = torch.as_tensor(data["raw_states"][:end], dtype=torch.float32)
+                    confidence = torch.as_tensor(data["raw_reference_confidence"][:end], dtype=torch.float32)
+                frames = endpoint_observation(states, fk)[:, :24]
+                frames = torch.cat((frames, confidence[:, None]), -1)
+            paths.append(frames)
+            lengths.append(0 if frames is None else len(frames))
+        width = max(1, max(lengths))
+        table = torch.zeros(len(paths), width, 25)
+        for index, frames in enumerate(paths):
+            if frames is not None:
+                table[index, : len(frames)] = frames
+                table[index, len(frames):] = frames[-1]
+        self.hand_reference = table.to(self.device)
+        self.hand_reference_length = torch.tensor(lengths, device=self.device)
+
+    def hand_reference_at(self, ids, endpoints):
+        """(tips, palm, palm 6D, valid) matched by palm proximity, then looked ahead."""
+        table = self.hand_reference[ids]
+        length = self.hand_reference_length[ids]
+        distance = (table[..., 15:18] - endpoints[:, None, 15:18]).norm(dim=-1)
+        steps = torch.arange(table.shape[1], device=table.device)
+        distance = torch.where(steps[None] < length[:, None], distance, torch.inf)
+        index = (distance.argmin(-1) + self.HAND_REFERENCE_LOOKAHEAD).minimum((length - 1).clamp_min(0))
+        frame = table[torch.arange(len(ids), device=table.device), index]
+        valid = (length > 0).to(frame.dtype) * frame[:, 24]
+        return frame[:, :15].reshape(-1, 5, 3), frame[:, 15:18], frame[:, 18:24], valid
 
     def at(self, ids, seconds):
         """Batched C1 quaternion Hermite spline with quiet constant endpoint extension."""

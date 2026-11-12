@@ -237,6 +237,42 @@ def endpoint_probe(state, goals, scale=1.0):
     return torch.cat((tips.flatten(-2), palm, state.new_zeros(n, 6)), -1)
 
 
+# Hand-reference decay in edge distance: full guidance beyond the outer bound, none
+# inside the inner bound. The wrist keeps guidance a little longer than the fingers
+# so the hand arrives in the approach pose before contact decisions are free.
+REF_TIP_INNER, REF_TIP_OUTER = 0.06, 0.15
+REF_PALM_INNER, REF_PALM_OUTER = 0.10, 0.25
+REF_ROTATION_STEP = 0.05  # rad per control step toward the reference palm orientation
+
+
+def reference_guidance(edge, inner, outer):
+    """1 far from the intent, 0 inside the contact band; shared by actor and reward."""
+    return smoothstep_local((edge - inner) / (outer - inner))
+
+
+def reference_nominal(current_tips, current_palm, current_rotation, reference, edge, confidence):
+    """Blend the retargeted approach reference into the nominal endpoint, then decay it.
+
+    ``reference`` is an object-frame snapshot of the demonstration hand at the matched
+    approach progress: fingertip positions (5, 3), palm position, palm 6D rotation and a
+    validity flag. Guidance is a bounded per-step pull toward that snapshot, scaled by
+    the edge-distance weight, so it supplies direction without replacing the endpoint
+    target or bypassing the execution limiter. Invalid or missing references contribute
+    nothing, so deployment does not depend on them.
+    """
+    tips_ref, palm_ref, rotation_ref, valid = reference
+    weight = reference_guidance(edge, REF_TIP_INNER, REF_TIP_OUTER) * confidence * valid
+    tips = current_tips + _clip_norm(tips_ref - current_tips, TIP_STEP) * weight[:, None, None]
+    palm_weight = reference_guidance(edge, REF_PALM_INNER, REF_PALM_OUTER) * confidence * valid
+    palm = current_palm + _clip_norm(palm_ref - current_palm, PALM_STEP) * palm_weight[:, None]
+    now = _rotation_from_6d(current_rotation)
+    target = _rotation_from_6d(rotation_ref)
+    delta = log(_quaternion_from_matrix(target @ now.transpose(-1, -2)))
+    step = _clip_norm(delta, REF_ROTATION_STEP) * palm_weight[:, None]
+    rotation = matrix(exp(step)) @ now
+    return tips, palm, rotation[..., :, :2].reshape(-1, 6), weight
+
+
 class EndpointActor(nn.Module):
     """Shared object-conditioned policy whose action is a 24D set of endpoint targets.
 
@@ -258,7 +294,7 @@ class EndpointActor(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
-    def nominal(self, history, goals):
+    def nominal(self, history, goals, reference=None):
         intent = goals[:, 0, 15:]
         anchors = intent[:, :15].reshape(-1, 5, 3)
         normals = F.normalize(intent[:, 15:30].reshape(-1, 5, 3), dim=-1, eps=1e-6)
@@ -266,7 +302,7 @@ class EndpointActor(nn.Module):
         last = history[:, -1]
         current_tips = last[:, :15].reshape(-1, 5, 3)
         current_palm = last[:, 15:18]
-        near, _ = approach_gate(last, goals)
+        near, distance = approach_gate(last, goals)
         standoff = APPROACH_STANDOFF * (1 - near)[:, None, None]
         desired = anchors + normals * standoff
         tips = current_tips + _clip_norm(desired - current_tips, TIP_STEP)
@@ -285,16 +321,28 @@ class EndpointActor(nn.Module):
         step = F.normalize(axis, dim=-1, eps=1e-9) * angle
         turned = matrix(exp(step)) @ rotation
         palm_rotation = turned[..., :, :2].reshape(-1, 6)
+        if reference is not None:
+            # The reference is the demonstration's approach pose at the matched
+            # progress; it only pulls while the hand is still outside the intent band.
+            confidence = intent[:, 35:40].clamp_min(0).amax(-1)
+            ref_tips, ref_palm, ref_rotation, _ = reference_nominal(
+                tips, palm, palm_rotation, reference, distance, confidence)
+            tips = torch.where(valid[..., None], ref_tips, tips)
+            palm, palm_rotation = ref_palm, ref_rotation
         return tips, palm, near, palm_rotation
 
-    def forward(self, history, goals, geometry):
+    def forward(self, history, goals, geometry, reference=None):
         residual = torch.tanh(
             self.net(torch.cat((history.flatten(-2), goals.flatten(-2), self.shape(geometry)), -1))
         )
-        tips, palm, _, nominal_rotation = self.nominal(history, goals)
-        fingertips = tips + residual[:, :15].reshape(-1, 5, 3) * 0.06
-        palm = palm + residual[:, 15:18] * 0.10
-        palm_rotation = _rotation_from_6d(nominal_rotation + residual[:, 18:24] * 2)
+        tips, palm, near, nominal_rotation = self.nominal(history, goals, reference)
+        # The residual decides contact once the hand is inside the intent band. Far
+        # away it is scaled by the same gate, so it cannot cancel or reverse the
+        # nominal approach the way an unbounded residual did in the v2 run.
+        gain = (0.15 + 0.85 * near)[:, None]
+        fingertips = tips + residual[:, :15].reshape(-1, 5, 3) * (0.06 * gain[:, None])
+        palm = palm + residual[:, 15:18] * (0.10 * gain)
+        palm_rotation = _rotation_from_6d(nominal_rotation + residual[:, 18:24] * (2 * gain))
         palm_rotation = palm_rotation[..., :, :2].reshape(-1, 6)
         return torch.cat((fingertips.flatten(-2), palm, palm_rotation), -1)
 
@@ -364,13 +412,29 @@ class EndpointPolicy(nn.Module):
         targets = limit_targets(state, smooth_targets(state, targets), near)
         return targets_to_action(state, targets), targets
 
-    def forward(self, history, goals, geometry, state):
-        endpoints = self.shared(history, goals, geometry)
+    def forward(self, history, goals, geometry, state, reference=None):
+        endpoints = self.shared(history, goals, geometry, reference)
         action, targets = self.execute(state, endpoints, history, goals)
         return action, targets, endpoints
 
-    def act(self, history, goals, geometry, state):
-        return self.forward(history, goals, geometry, state)
+    def act(self, history, goals, geometry, state, reference=None):
+        return self.forward(history, goals, geometry, state, reference)
+
+    def adapter_consistency(self, state, endpoints):
+        """Differentiable FK error of the adapter's qpos targets against the commanded endpoints.
+
+        The adapter is a morphology-specific map and is trained only on this loss, never on
+        task return. The actor therefore transfers across hands by swapping the adapter.
+        """
+        targets = self.adapter(state, endpoints)
+        drive = torch.stack([self.adapter.fk.expand(targets[..., 7:])[name] for name in JOINT_NAMES], -1)
+        achieved = endpoint_observation(torch.cat((
+            targets[..., :3], targets[..., 3:7], drive, state[..., st.Q.stop:].new_zeros(
+                *targets.shape[:-1], st.STATE_DIM - st.Q.stop)), -1), self.adapter.fk)[..., :ENDPOINT_DIM]
+        position = (achieved[..., :18] - endpoints[..., :18]).square().sum(-1)
+        rotation = log(mul(conj(_quaternion_from_matrix(_rotation_from_6d(endpoints[..., 18:24]))),
+                           _quaternion_from_matrix(_rotation_from_6d(achieved[..., 18:24]))))
+        return position.mean() + rotation.square().sum(-1).mean(), position.mean()
 
     def freeze_shared(self):
         """Train only this morphology's adapter while retaining endpoint task behavior."""
@@ -390,8 +454,9 @@ class EndpointCritic(nn.Module):
         return value.squeeze(-1)
 
 
-def initialize_inspire_adapter(adapter, device, samples=16384, steps=1500, seed=1729):
-    """Supervise the small inverse map using reachable configurations generated by Inspire FK."""
+def initialize_inspire_adapter(policy, device, samples=16384, steps=1500, seed=1729):
+    """Fit the adapter with FK consistency on reachable configurations, not task return."""
+    adapter = policy.adapter
     generator = torch.Generator(device=device).manual_seed(seed)
     fk = adapter.fk
     base = st.initial_state(samples, device)
@@ -415,22 +480,11 @@ def initialize_inspire_adapter(adapter, device, samples=16384, steps=1500, seed=
     )
     target[:, st.Q] = torch.stack([fk.expand(target_drive)[name] for name in JOINT_NAMES], -1)
     endpoints = endpoint_observation(target, fk)[..., :ENDPOINT_DIM]
-    target_qpos = torch.cat((target[:, st.WP], target[:, st.WQ], target_drive), -1)
     optimizer = torch.optim.Adam(adapter.parameters(), lr=1e-3)
     batch = min(512, samples)
     for _ in range(steps):
         ids = torch.randint(samples, (batch,), device=device, generator=generator)
-        prediction = adapter(base[ids], endpoints[ids])
-        position = F.smooth_l1_loss(
-            (prediction[:, :3] - target_qpos[ids, :3]) / 0.1, torch.zeros_like(prediction[:, :3])
-        )
-        rotation = log(mul(conj(target_qpos[ids, 3:7]), prediction[:, 3:7]))
-        orientation = F.smooth_l1_loss(rotation / 0.5, torch.zeros_like(rotation))
-        drives = F.smooth_l1_loss(
-            (prediction[:, 7:] - target_qpos[ids, 7:]) / prediction.new_tensor(DRIVE_UPPER),
-            torch.zeros_like(prediction[:, 7:]),
-        )
-        loss = position + orientation + drives
+        loss, _ = policy.adapter_consistency(base[ids], endpoints[ids])
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)

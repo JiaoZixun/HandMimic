@@ -73,8 +73,9 @@ def evaluate(cfg, actor=None, checkpoint=None, split="test", limit=None, output=
                     else library.goals(state, runner.ids, runner.task)
                 )
                 if runner.endpoint_mode:
+                    reference = library.hand_reference_at(runner.ids, runner.history[:, -1, :24])
                     action, targets, endpoints = actor.act(
-                        runner.history, goals, runner.geometry, state
+                        runner.history, goals, runner.geometry, state, reference
                     )
                     confidence = library.fixed_intent_confidence[clip_id]
                 else:

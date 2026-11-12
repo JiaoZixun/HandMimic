@@ -116,7 +116,7 @@ class ObjectTrajectoryTrainer:
         if self.endpoint_mode:
             self.actor = EndpointPolicy(cfg.hidden, cfg.history, 4).to(cfg.device)
             self.adapter_init_loss = initialize_inspire_adapter(
-                self.actor.adapter, cfg.device, samples=16384, steps=1500, seed=cfg.seed + 1729
+                self.actor, cfg.device, samples=16384, steps=1500, seed=cfg.seed + 1729
             )
             self.critic = EndpointCritic(cfg.hidden, cfg.history, 4).to(cfg.device)
             if cfg.endpoint_shared_checkpoint:
@@ -137,8 +137,18 @@ class ObjectTrajectoryTrainer:
         self.estimator = BearingEstimator().to(cfg.device)
         fused = dict(fused=True) if self.device.type == "cuda" else {}
         self.ow = torch.optim.Adam(self.wm.parameters(), lr=cfg.lr_wm, **fused)
-        self.oa = torch.optim.Adam((p for p in self.actor.parameters() if p.requires_grad),
-                                   lr=cfg.lr_actor, betas=(0.9, 0.95), **fused)
+        # The adapter is a morphology-specific map. It is trained only by FK consistency,
+        # so the shared endpoint actor transfers by swapping the adapter.
+        actor_params = (
+            self.actor.shared.parameters() if self.endpoint_mode else self.actor.parameters()
+        )
+        self.oa = torch.optim.Adam(
+            (p for p in actor_params if p.requires_grad), lr=cfg.lr_actor, betas=(0.9, 0.95), **fused
+        )
+        self.ok = (
+            torch.optim.Adam(self.actor.adapter.parameters(), lr=cfg.lr_actor, **fused)
+            if self.endpoint_mode else None
+        )
         self.oc = torch.optim.Adam(self.critic.parameters(), lr=cfg.lr_critic, **fused)
         self.oe = torch.optim.Adam(self.estimator.parameters(), lr=cfg.lr_wm, **fused)
         self.runner = ObjectRunner(cfg, self.lib, cfg.num_envs)
@@ -252,9 +262,15 @@ class ObjectTrajectoryTrainer:
     def goals(self, state, ids, task):
         return self.lib.endpoint_goals(state, ids, task) if self.endpoint_mode else self.lib.goals(state, ids, task)
 
-    def actor_step(self, history, goals, geometry, state):
+    def hand_reference(self, state, ids):
+        if not self.endpoint_mode:
+            return None
+        current = self.feature_fn(state, self.runner.task.new_zeros(len(state), self.runner.task.shape[-1]))
+        return self.lib.hand_reference_at(ids, current[:, :24])
+
+    def actor_step(self, history, goals, geometry, state, reference=None):
         if self.endpoint_mode:
-            action, targets, endpoints = self.actor.act(history, goals, geometry, state)
+            action, targets, endpoints = self.actor.act(history, goals, geometry, state, reference)
             return action, targets, endpoints
         return self.actor(history, goals, geometry), None, None
 
@@ -535,7 +551,8 @@ class ObjectTrajectoryTrainer:
         with torch.enable_grad(), frozen(self.wm, self.estimator, self.critic, self.actor):
             state, task = source["states"], source["task"]
             base = self.actor.shared(source["history"], self.goals(state, source["clip"], task),
-                                     source["geometry"]).detach()
+                                     source["geometry"],
+                                     self.lib.hand_reference_at(source["clip"], source["history"][:, -1, :24])).detach()
             perturbation = torch.zeros_like(base, requires_grad=True)
             history = source["history"]
             objective, alive = state.new_zeros(n), state.new_ones(n)
@@ -619,7 +636,14 @@ class ObjectTrajectoryTrainer:
         with frozen(self.wm, self.estimator, self.critic):
             for h in range(self.horizon):
                 goals = self.goals(state, ids, task)
-                action, targets, _ = self.actor_step(history, goals, geometry, state)
+                reference = self.lib.hand_reference_at(ids, history[:, -1, :24]) if self.endpoint_mode else None
+                action, targets, endpoints = self.actor_step(history, goals, geometry, state, reference)
+                if self.ok is not None:
+                    consistency, _ = self.actor.adapter_consistency(state.detach(), endpoints.detach())
+                    self.ok.zero_grad(set_to_none=True)
+                    consistency.backward()
+                    torch.nn.utils.clip_grad_norm_(self.actor.adapter.parameters(), 1.0)
+                    self.ok.step()
                 nxt, info = self.wm.step(state, action, context, geometry, True, targets=targets)
                 evidence = (
                     self.reward.bearing(info)
@@ -725,6 +749,7 @@ class ObjectTrajectoryTrainer:
                     "estimator",
                     "ow",
                     "oa",
+                    "ok",
                     "oc",
                     "oe",
                 )
@@ -742,7 +767,9 @@ class ObjectTrajectoryTrainer:
             p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in self.lib.paths
         }:
             raise ValueError("resume reference fingerprints changed")
-        for k in ("wm", "actor", "critic", "target_critic", "estimator", "ow", "oa", "oc", "oe"):
+        for k in ("wm", "actor", "critic", "target_critic", "estimator", "ow", "oa", "ok", "oc", "oe"):
+            if k == "ok" and d.get("ok") is None:
+                continue
             getattr(self, k).load_state_dict(d[k])
         torch.set_rng_state(d["torch_rng"].cpu())
         np.random.set_state(d["numpy_rng"])

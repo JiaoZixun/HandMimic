@@ -247,7 +247,8 @@ class ObjectRunner:
             clip = self.ids.clone()
             goals = self.lib.endpoint_goals(s, clip, m) if self.endpoint_mode else self.lib.goals(s, clip, m)
             if self.endpoint_mode:
-                endpoints = actor.shared(self.history, goals, self.geometry)
+                reference = self.lib.hand_reference_at(clip, self.history[:, -1, :24])
+                endpoints = actor.shared(self.history, goals, self.geometry, reference)
                 noise = torch.randn_like(endpoints)
                 noise[..., :18] *= 0.005 * self.cfg.noise / 0.1
                 noise[..., 18:] *= 0.02 * self.cfg.noise / 0.1

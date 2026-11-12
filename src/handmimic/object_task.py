@@ -312,7 +312,10 @@ class ObjectRewards:
                 * smoothstep((0.006 - info["clearance"]) / 0.006)
             )
             hf = 0.1 * drop
-            timeout = task_timeouts(next_task, self.cfg)
+            # A grasp or episode timeout ends the rollout but is not a failure: the
+            # critic bootstraps it instead of being trained on -failure_cost. Only
+            # an actual drop after a bearing latch is a failure hazard.
+            timeout = task_timeouts(next_task, self.cfg) & (next_task[..., LATCH] > 0.5)
             hf = torch.where(timeout, 1 - hs, hf * (1 - hs))
         else:
             hs = success.to(after.dtype)
