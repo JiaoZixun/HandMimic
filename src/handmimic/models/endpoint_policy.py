@@ -171,22 +171,20 @@ def object_up(history_last):
 
 
 def approach_gate(history_last, goals):
-    """1 inside the contact band, 0 in the far field; shared by Actor and executor.
+    """1 inside the contact band, 0 in the far field; shared by Actor, executor and reward.
 
-    Opens when fingertips reach the intent band, or when the palm has reached the
-    pre-contact standoff pose (so closing can begin even before tips are inside).
+    Opens only on the confidence-weighted fingertip distance to the intent edge. A
+    palm-standoff gate built from averaged intent normals used to open the band at
+    a pose on the wrong side of the object (40% of clips disagree with the
+    demonstration's approach side by >60 deg) and switched off the reference early.
     """
     intent = goals[:, 0, 15:]
     distance, _ = intent_edge_distance(history_last[..., :15].reshape(-1, 5, 3), intent)
-    tip_gate = smoothstep_local((NEAR_OUTER - distance) / (NEAR_OUTER - NEAR_INNER))
-    center, direction = palm_approach_axis(intent, object_up(history_last))
-    standoff = center + direction * (PALM_OFFSET + APPROACH_STANDOFF)
-    palm_error = (history_last[..., 15:18] - standoff).norm(dim=-1)
-    # rot6d is row-major (3x2); take the true palm x column.
-    palm_x = _rotation_from_6d(history_last[..., 18:24])[..., 0]
-    facing = (palm_x * direction).sum(-1)
-    palm_gate = smoothstep_local((0.05 - palm_error) / 0.03) * smoothstep_local((facing - 0.7) / 0.2)
-    return torch.maximum(tip_gate, palm_gate), distance
+    return near_from_edge(distance), distance
+
+
+def near_from_edge(distance):
+    return smoothstep_local((NEAR_OUTER - distance) / (NEAR_OUTER - NEAR_INNER))
 
 
 def smoothstep_local(x):
@@ -237,17 +235,17 @@ def endpoint_probe(state, goals, scale=1.0):
     return torch.cat((tips.flatten(-2), palm, state.new_zeros(n, 6)), -1)
 
 
-# Hand-reference decay in edge distance: full guidance beyond the outer bound, none
-# inside the inner bound. The wrist keeps guidance a little longer than the fingers
-# so the hand arrives in the approach pose before contact decisions are free.
-REF_TIP_INNER, REF_TIP_OUTER = 0.06, 0.15
-REF_PALM_INNER, REF_PALM_OUTER = 0.10, 0.25
+# The retargeted reference guides the whole approach up to the demonstration's grasp
+# pose and fades out on the same fingertip-edge band that opens the contact gate,
+# so its weight is exactly 1 - near: zero inside the band, where the actor alone
+# decides the grasp. (v3 faded it at 6-15 cm and handed the last stretch to a
+# geometric palm goal on the wrong side of the object.)
 REF_ROTATION_STEP = 0.05  # rad per control step toward the reference palm orientation
 
 
-def reference_guidance(edge, inner, outer):
+def reference_guidance(edge):
     """1 far from the intent, 0 inside the contact band; shared by actor and reward."""
-    return smoothstep_local((edge - inner) / (outer - inner))
+    return 1 - near_from_edge(edge)
 
 
 def reference_nominal(current_tips, current_palm, current_rotation, reference, edge, confidence):
@@ -261,9 +259,9 @@ def reference_nominal(current_tips, current_palm, current_rotation, reference, e
     nothing, so deployment does not depend on them.
     """
     tips_ref, palm_ref, rotation_ref, valid = reference
-    weight = reference_guidance(edge, REF_TIP_INNER, REF_TIP_OUTER) * confidence * valid
+    weight = reference_guidance(edge) * confidence * valid
     tips = current_tips + _clip_norm(tips_ref - current_tips, TIP_STEP) * weight[:, None, None]
-    palm_weight = reference_guidance(edge, REF_PALM_INNER, REF_PALM_OUTER) * confidence * valid
+    palm_weight = weight
     palm = current_palm + _clip_norm(palm_ref - current_palm, PALM_STEP) * palm_weight[:, None]
     now = _rotation_from_6d(current_rotation)
     target = _rotation_from_6d(rotation_ref)
@@ -322,13 +320,20 @@ class EndpointActor(nn.Module):
         turned = matrix(exp(step)) @ rotation
         palm_rotation = turned[..., :, :2].reshape(-1, 6)
         if reference is not None:
-            # The reference is the demonstration's approach pose at the matched
-            # progress; it only pulls while the hand is still outside the intent band.
+            # With a valid demonstration the approach follows it alone, from the
+            # current endpoint, and its pull fades to zero inside the contact band.
+            # The geometric palm goal/turn remains only as a fallback without data.
+            has = (reference[3] > 0.05)
             confidence = intent[:, 35:40].clamp_min(0).amax(-1)
             ref_tips, ref_palm, ref_rotation, _ = reference_nominal(
-                tips, palm, palm_rotation, reference, distance, confidence)
-            tips = torch.where(valid[..., None], ref_tips, tips)
-            palm, palm_rotation = ref_palm, ref_rotation
+                current_tips, current_palm, last[:, 18:24], reference, distance, confidence)
+            # Inside the band the fingertips keep the intent pull (contact regions),
+            # the palm pose is the actor's.
+            ref_tips = torch.where(valid[..., None], ref_tips + (tips - current_tips) * near[:, None, None],
+                                   ref_tips)
+            tips = torch.where(has[:, None, None], ref_tips, tips)
+            palm = torch.where(has[:, None], ref_palm, palm)
+            palm_rotation = torch.where(has[:, None], ref_rotation, palm_rotation)
         return tips, palm, near, palm_rotation
 
     def forward(self, history, goals, geometry, reference=None):
@@ -457,8 +462,32 @@ class EndpointCritic(nn.Module):
         return value.squeeze(-1)
 
 
-def initialize_inspire_adapter(policy, device, samples=16384, steps=1500, seed=1729):
-    """Fit the adapter with FK consistency on reachable configurations, not task return."""
+def adapter_demo_loss(policy, current, target):
+    """FK consistency plus drive supervision on retargeted (current, target) pairs.
+
+    The object pose is copied from the current state so the target endpoints are
+    expressed in the same object frame the adapter sees.
+    """
+    target = target.clone()
+    target[..., st.OP] = current[..., st.OP]
+    target[..., st.OQ] = current[..., st.OQ]
+    endpoints = endpoint_observation(target, policy.adapter.fk)[..., :ENDPOINT_DIM]
+    consistency, position = policy.adapter_consistency(current, endpoints)
+    predicted = policy.adapter(current, endpoints)[..., 7:13]
+    drives = target[..., st.Q][..., st.DRIVES.to(target.device)]
+    drive = (predicted - drives).square().mean()
+    return consistency + ADAPTER_DRIVE_WEIGHT * drive, position, drive
+
+
+ADAPTER_DRIVE_WEIGHT = 0.5
+
+
+def initialize_inspire_adapter(policy, device, samples=16384, steps=1500, seed=1729, demos=None):
+    """Fit the adapter with FK consistency on reachable configurations, not task return.
+
+    ``demos`` (current, target) retargeted pairs add drive supervision so the
+    redundant finger map converges to the demonstrated hand shape.
+    """
     adapter = policy.adapter
     generator = torch.Generator(device=device).manual_seed(seed)
     fk = adapter.fk
@@ -485,9 +514,15 @@ def initialize_inspire_adapter(policy, device, samples=16384, steps=1500, seed=1
     endpoints = endpoint_observation(target, fk)[..., :ENDPOINT_DIM]
     optimizer = torch.optim.Adam(adapter.parameters(), lr=1e-3)
     batch = min(512, samples)
+    if demos is not None:
+        demo_current, demo_target = (x.to(device) for x in demos)
     for _ in range(steps):
         ids = torch.randint(samples, (batch,), device=device, generator=generator)
         loss, _ = policy.adapter_consistency(base[ids], endpoints[ids])
+        if demos is not None:
+            pick = torch.randint(len(demo_current), (batch,), device=device, generator=generator)
+            demo, _, _ = adapter_demo_loss(policy, demo_current[pick], demo_target[pick])
+            loss = loss + demo
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)

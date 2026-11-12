@@ -353,6 +353,7 @@ class ObjectReferenceLibrary:
         require_fixed_intent=False,
     ):
         self.device = torch.device(device)
+        self.split = split
         self.object_id = object_id
         self.grasp_buffer_seconds = float(grasp_buffer_seconds)
         self.clips, self.paths = [], []
@@ -561,23 +562,40 @@ class ObjectReferenceLibrary:
         """
         from ..robot import InspireKinematics
         from ..models.endpoint_policy import endpoint_observation
+        from ..models import state as st
 
         root = Path(cache).parent / "dexycb" / split
         fk = InspireKinematics()
-        paths, lengths = [], []
+        paths, lengths, near_states = [], [], []
         for path in self.paths:
             source = root / Path(path).name
             frames = None
+            near_state = None
             if source.exists():
                 with np.load(source, allow_pickle=False) as data:
                     if abs(float(data["dt"]) - dt) > 1e-8:
                         raise ValueError(f"retarget cache {source} is not at control dt={dt}")
-                    end = int(data["grasp_frame"]) + 1
-                    states = torch.as_tensor(data["raw_states"][:end], dtype=torch.float32)
-                    confidence = torch.as_tensor(data["raw_reference_confidence"][:end], dtype=torch.float32)
-                frames = endpoint_observation(states, fk)[:, :24]
-                frames = torch.cat((frames, confidence[:, None]), -1)
+                    all_states = torch.as_tensor(data["raw_states"], dtype=torch.float32)
+                    all_confidence = torch.as_tensor(data["raw_reference_confidence"], dtype=torch.float32)
+                    grasp = int(data["grasp_frame"])
+                # End at the demonstration frame whose fingertips are closest to the
+                # fixed HOI intent (searched up to the object leaving the table), so
+                # the guidance reaches the contact band. grasp_frame and the intent
+                # source frames differ by 10-30 frames on many clips.
+                observed = endpoint_observation(all_states, fk)[:, :24]
+                moved = (all_states[:, st.OP] - all_states[:1, st.OP]).norm(dim=-1) > 0.01
+                lift = int(moved.float().argmax()) if bool(moved.any()) else len(observed) - 1
+                limit = min(len(observed), max(grasp, lift) + 1)
+                intent = self.fixed_intents[len(paths)]
+                anchors = torch.as_tensor(intent["fixed_intent_anchor"], dtype=torch.float32)
+                weight = torch.as_tensor(intent["fixed_intent_confidence"], dtype=torch.float32)
+                weight = weight * (weight > 0.05)
+                error = ((observed[:limit, :15].reshape(-1, 5, 3) - anchors).norm(dim=-1) * weight).sum(-1)
+                end = int(error.argmin()) + 1
+                frames = torch.cat((observed[:end], all_confidence[:end, None]), -1)
+                near_state = all_states[end - 1]
             paths.append(frames)
+            near_states.append(near_state)
             lengths.append(0 if frames is None else len(frames))
         width = max(1, max(lengths))
         table = torch.zeros(len(paths), width, 25)
@@ -586,7 +604,32 @@ class ObjectReferenceLibrary:
                 table[index, : len(frames)] = frames
                 table[index, len(frames):] = frames[-1]
         self.hand_reference = table.to(self.device)
+        # Retargeted demonstration state at the end of the hand reference (fingertips
+        # in the contact band); used for near-contact training starts.
+        self.near_contact_states = near_states
         self.hand_reference_length = torch.tensor(lengths, device=self.device)
+
+    def adapter_demonstrations(self, lag=3):
+        """(current, target) retargeted state pairs for adapter shape supervision.
+
+        The retargeted qpos is one valid solution of the redundant endpoint->qpos
+        map; supervising drives toward it selects the human-like hand shape that
+        FK consistency alone leaves undetermined.
+        """
+        root = self.cache_root.parent / "dexycb" / self.split
+        current, target = [], []
+        for path in self.paths:
+            source = root / Path(path).name
+            if not source.exists():
+                continue
+            with np.load(source, allow_pickle=False) as data:
+                states = torch.as_tensor(data["raw_states"], dtype=torch.float32)
+            if len(states) > lag:
+                current.append(states[:-lag])
+                target.append(states[lag:])
+        if not current:
+            return None
+        return torch.cat(current), torch.cat(target)
 
     def hand_reference_at(self, ids, endpoints):
         """(tips, palm, palm 6D, valid) matched by palm proximity, then looked ahead."""

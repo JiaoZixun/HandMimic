@@ -78,6 +78,7 @@ class Config:
     grasp_timeout: float = 5.0
     bearing_loss_timeout: float = 0.30
     snapshot_start_probability: float = 0.50
+    near_start_probability: float = 0.0
     probe_probability: float = 0.20
     probe_steps: int = 6
     probe_scale: float = 1.0

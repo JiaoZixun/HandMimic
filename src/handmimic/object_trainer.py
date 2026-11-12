@@ -20,7 +20,8 @@ from .envs.physics import HandObjectEnv
 from .models import WorldModel
 from .models.object_policy import ObjectActor, ObjectCritic
 from .models.endpoint_policy import (
-    EndpointPolicy, EndpointCritic, initialize_inspire_adapter, smooth_targets, targets_to_action,
+    EndpointPolicy, EndpointCritic, adapter_demo_loss, initialize_inspire_adapter, smooth_targets,
+    targets_to_action,
 )
 from .object_runner import ObjectRunner
 from .object_task import (
@@ -113,10 +114,14 @@ class ObjectTrajectoryTrainer:
         )
         if cfg.compile_world_model:
             self.wm.enable_compile(cfg.compile_mode)
+        self.adapter_demos = None
         if self.endpoint_mode:
             self.actor = EndpointPolicy(cfg.hidden, cfg.history, 4).to(cfg.device)
+            demos = self.lib.adapter_demonstrations()
+            self.adapter_demos = None if demos is None else tuple(x.to(cfg.device) for x in demos)
             self.adapter_init_loss = initialize_inspire_adapter(
-                self.actor, cfg.device, samples=16384, steps=1500, seed=cfg.seed + 1729
+                self.actor, cfg.device, samples=16384, steps=1500, seed=cfg.seed + 1729,
+                demos=self.adapter_demos,
             )
             self.critic = EndpointCritic(cfg.hidden, cfg.history, 4).to(cfg.device)
             if cfg.endpoint_shared_checkpoint:
@@ -638,12 +643,8 @@ class ObjectTrajectoryTrainer:
                 goals = self.goals(state, ids, task)
                 reference = self.lib.hand_reference_at(ids, history[:, -1, :24]) if self.endpoint_mode else None
                 action, targets, endpoints = self.actor_step(history, goals, geometry, state, reference)
-                if self.ok is not None:
-                    consistency, _ = self.actor.adapter_consistency(state.detach(), endpoints.detach())
-                    self.ok.zero_grad(set_to_none=True)
-                    consistency.backward()
-                    torch.nn.utils.clip_grad_norm_(self.actor.adapter.parameters(), 1.0)
-                    self.ok.step()
+                if h == 0:
+                    adapter_state, adapter_endpoints = state.detach(), endpoints.detach()
                 nxt, info = self.wm.step(state, action, context, geometry, True, targets=targets)
                 evidence = (
                     self.reward.bearing(info)
@@ -666,12 +667,33 @@ class ObjectTrajectoryTrainer:
                 raise FloatingPointError("nonfinite object BPTT loss")
             self.oa.zero_grad(set_to_none=True)
             loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 1.0)
+            # Task-return gradients reaching the adapter are discarded: the adapter is
+            # trained only by FK consistency and demonstration shape.
+            if self.endpoint_mode:
+                self.actor.adapter.zero_grad(set_to_none=True)
+            norm = torch.nn.utils.clip_grad_norm_(
+                self.actor.shared.parameters() if self.endpoint_mode else self.actor.parameters(), 1.0)
             if not torch.isfinite(norm):
                 raise FloatingPointError("nonfinite object Actor gradient")
             self.oa.step()
+        metrics = dict(actor_loss=float(loss.detach()), actor_grad=float(norm))
+        if self.ok is not None:
+            # Updated after the Actor step: stepping it inside the rollout would modify
+            # weights the BPTT graph still needs for backward.
+            consistency, position = self.actor.adapter_consistency(adapter_state, adapter_endpoints)
+            if self.adapter_demos is not None:
+                pick = torch.randint(len(self.adapter_demos[0]), (len(adapter_state),), device=adapter_state.device)
+                demo, _, drive = adapter_demo_loss(
+                    self.actor, self.adapter_demos[0][pick], self.adapter_demos[1][pick])
+                consistency = consistency + demo
+                metrics["adapter_drive_error"] = float(drive.detach())
+            self.ok.zero_grad(set_to_none=True)
+            consistency.backward()
+            torch.nn.utils.clip_grad_norm_(self.actor.adapter.parameters(), 1.0)
+            self.ok.step()
+            metrics["adapter_fk_position"] = float(position.detach())
         self.actor_updates += 1
-        return dict(actor_loss=float(loss.detach()), actor_grad=float(norm))
+        return metrics
 
     def validate_endpoint(self, iteration):
         """Select checkpoints only from complete free-tabletop validation episodes."""

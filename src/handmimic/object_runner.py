@@ -13,7 +13,7 @@ from .object_task import (
     features,
     HardTaskMonitor,
 )
-from .rotations import apply, mul
+from .rotations import apply, conj, mul
 from .starts import SnapshotBank, bearing_certificate
 from .rewards import failure
 from .endpoint_task import (
@@ -119,6 +119,7 @@ class ObjectRunner:
         self.snapshots = SnapshotBank(cfg.snapshot_capacity)
         self.bank, self.bank_lengths, self.bank_elapsed = reset_banks(cfg, library)
         self.settle_bank()
+        self.near_bank = self.build_near_bank() if self.endpoint_mode else None
         self.last_info = empty_info(st.initial_state(n, cfg.device), self.context, cfg.dt)
         self.certified = torch.zeros(n, device=cfg.device, dtype=torch.long)
         self.episodes = torch.zeros_like(self.certified)
@@ -162,6 +163,48 @@ class ObjectRunner:
             self.bank[rows, 0] = settled
 
     @torch.no_grad()
+    def build_near_bank(self, max_backoff=0.06):
+        """Near-contact starts: the retargeted hand just outside its demonstrated grasp.
+
+        The demonstration hand pose at the end of the hand reference (fingertips in
+        the contact band) is moved from the demo object frame onto the settled
+        simulated object. The palm is backed off along the object->palm axis in
+        1 cm steps until the native query reports no hand contact, so no
+        penetrating or pre-loaded contact is ever installed. These starts only
+        put the hand where the free contact phase begins; the grasp itself and
+        all load are produced by the policy in simulation.
+        """
+        states = getattr(self.lib, "near_contact_states", None)
+        if not states:
+            return None
+        bank, valid = self.bank[:, 0].clone(), torch.zeros(len(self.bank), dtype=torch.bool)
+        for clip, demo in enumerate(states):
+            if demo is None:
+                continue
+            demo = demo.to(bank.device)
+            home = bank[clip]
+            relative_q = mul(conj(demo[st.OQ]), demo[st.WQ])
+            relative_p = apply(conj(demo[st.OQ]), demo[st.WP] - demo[st.OP])
+            wrist_q = mul(home[st.OQ], relative_q)
+            wrist_p = home[st.OP] + apply(home[st.OQ], relative_p)
+            away = wrist_p - home[st.OP]
+            away = away / away.norm().clamp_min(1e-6)
+            for step in range(int(max_backoff / 0.01) + 1):
+                candidate = home.clone()
+                candidate[st.WP] = wrist_p + away * 0.01 * step
+                candidate[st.WQ] = wrist_q
+                candidate[st.Q] = demo[st.Q]
+                for part in (st.QD, st.WV, st.WW):
+                    candidate[part] = 0
+                candidate[st.TP], candidate[st.TQ] = candidate[st.WP], candidate[st.WQ]
+                candidate[st.TJ] = demo[st.Q][st.DRIVES.to(demo.device)]
+                candidate[st.PA] = 0
+                if self.env.reset_clearance(candidate, hand_only=True) > 0.002:
+                    bank[clip], valid[clip] = candidate, True
+                    break
+        return bank, valid.to(bank.device)
+
+    @torch.no_grad()
     def reset(self, ids, iteration=0, clip_ids=None, home_only=False, seed=None):
         if not len(ids):
             return
@@ -183,6 +226,10 @@ class ObjectRunner:
             states[:, st.WQ] = mul(rot, states[:, st.WQ])
             states[:, st.TP] = apply(rot, states[:, st.TP]) + shift
             states[:, st.TQ] = mul(rot, states[:, st.TQ])
+        if not home_only and self.near_bank is not None and self.cfg.near_start_probability > 0:
+            near, near_valid = self.near_bank
+            use = (torch.rand(len(ids), device=ids.device) < self.cfg.near_start_probability) & near_valid[clips]
+            states = torch.where(use[:, None], near[clips], states)
         self.env.reset(states, ids)
         self.ids[ids] = clips
         current = self.env.state()[ids]

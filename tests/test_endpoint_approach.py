@@ -168,3 +168,23 @@ def test_prelatch_lift_displacement_is_credited_on_first_segment():
     again = update_endpoint_task(moved, task, torch.tensor([1.0]), lib, torch.tensor([0]))
     assert torch.allclose(again[0, MARKS], task[0, MARKS])
     assert approach_gate is not None
+
+
+def test_reference_weight_is_zero_inside_contact_band_and_one_far_away():
+    from handmimic.models.endpoint_policy import NEAR_INNER, NEAR_OUTER, reference_guidance
+    edge = torch.tensor([0.0, NEAR_INNER, (NEAR_INNER + NEAR_OUTER) / 2, NEAR_OUTER, 0.3])
+    weight = reference_guidance(edge)
+    assert weight[0] == 0 and weight[1] == 0
+    assert 0 < weight[2] < 1
+    assert weight[3] == 1 and weight[4] == 1
+    assert torch.all(weight[1:] >= weight[:-1])
+
+
+def test_reach_potential_spends_most_of_its_range_on_the_approach():
+    reward, state = _reward(), st.initial_state(1)
+    ids = torch.tensor([0])
+    start = reward.reach(state, None, _local(0.50), ids)[0].item()
+    band = reward.reach(state, None, _local(0.07), ids)[0].item()
+    far = reward.reach(state, None, _local(1.50), ids)[0].item()
+    assert band - start > 0.5
+    assert far > 0 and start > far

@@ -4,7 +4,6 @@ import torch
 from .models import state as st
 from .models.endpoint_policy import (
     endpoint_observation, intent_edge_distance, reference_guidance,
-    REF_TIP_INNER, REF_TIP_OUTER, REF_PALM_INNER, REF_PALM_OUTER,
 )
 from .rewards import physical_grasp_terms
 from .object_task import (
@@ -185,10 +184,12 @@ class EndpointRewards(ObjectRewards):
     """
 
     require_opposition = False
-    # The kernel stays near-linear out past any desktop start (clips begin up to
-    # ~0.7 m away). Truncating at 0.6 m removed the return gradient once the hand
-    # was pushed past it, so an escaping policy was never pulled back.
-    REACH_RANGE = 1.5
+    # Hyperbolic kernel 1 / (1 + d / REACH_SCALE): never truncated, so an escaped
+    # hand is still pulled back (slope 0.055/m at 1.5 m), and most of its range lies
+    # in the approach itself. A desktop start (~0.45 m) scores ~0.25 and the band 1,
+    # so approach is worth ~0.75 of potential; the v3 linear kernel over 1.5 m gave
+    # the start 0.92 and the whole approach only ~0.08.
+    REACH_SCALE = 0.15
 
     def __init__(self, cfg, library):
         super().__init__(cfg, library)
@@ -220,8 +221,9 @@ class EndpointRewards(ObjectRewards):
             return state.new_zeros(len(state))
         current = endpoint_observation(state)[..., :24]
         tips, palm, _, valid = self.library.hand_reference_at(ids, current)
-        weight = reference_guidance(edge, REF_TIP_INNER, REF_TIP_OUTER).mean(-1) * valid
-        palm_weight = reference_guidance(edge, REF_PALM_INNER, REF_PALM_OUTER).mean(-1) * valid
+        distance, _, _ = self.intent_terms(state, ids, local)
+        weight = reference_guidance(distance) * valid
+        palm_weight = weight
         tip_error = (endpoint_observation(state)[..., :15].reshape(*state.shape[:-1], 5, 3) - tips).norm(dim=-1).mean(-1)
         palm_error = (current[..., 15:18] - palm).norm(dim=-1)
         return weight * torch.exp(-tip_error / 0.04) + palm_weight * torch.exp(-palm_error / 0.06)
@@ -231,8 +233,8 @@ class EndpointRewards(ObjectRewards):
             return super().reach(state, geometry, local)
         local = self.geometry.local(state, geometry) if local is None else local
         distance, _, _ = self.intent_terms(state, ids, local)
-        score = 1 - _smooth_linear(distance) / _smooth_linear(distance.new_tensor(self.REACH_RANGE))
-        return score.clamp(0, 1), distance
+        score = 1 / (1 + _smooth_linear(distance) / self.REACH_SCALE)
+        return score, distance
 
     def affordance_match(self, state, task, ids, geometry, local=None):
         local = self.geometry.local(state, geometry) if local is None else local
