@@ -243,7 +243,7 @@ def test_v5_config_preserves_v4_settings_with_distinct_output_and_trust_gate():
     root = Path(__file__).resolve().parents[1]
     v4 = Config.load(root / "configs/can_endpoint_v4_500.yaml")
     v5 = Config.load(root / "configs/can_endpoint_v5_500.yaml")
-    assert v5.contact_trust_min == 0.6
+    assert v5.contact_trust_min == 0.5
     assert v5.run_dir == v4.run_dir.replace("v4", "v5")
-    expected = asdict(v4) | dict(contact_trust_min=0.6, run_dir=v5.run_dir)
+    expected = asdict(v4) | dict(contact_trust_min=0.5, run_dir=v5.run_dir)
     assert asdict(v5) == expected
