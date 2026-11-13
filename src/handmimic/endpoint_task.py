@@ -233,14 +233,18 @@ class EndpointRewards(ObjectRewards):
         return distance, edge, weights
 
     def contact_match(self, state, ids, info, local):
-        """Match geometric contact labels with differentiable, weight-normalised force."""
+        """Reward loaded fingers inside current regions; off-region load is costed separately.
+
+        Labels come from current hand geometry, so outside fingers are unlabeled rather
+        than negative targets. Their load is penalized separately by ``cost()``.
+        """
         _, edge, _ = self.intent_terms(state, ids, local, signed=True)
         valid = self._intent(ids)[..., 35:40] > 0.05
-        mask = (valid & ((edge <= 0) | (edge >= 0.02))).to(state.dtype)
-        target = (edge <= 0).to(state.dtype)
+        inside = edge <= 0
         load = info["normal_load"][..., :5].clamp_min(0) / info["weight"].clamp_min(0.01)[..., None]
         contact = smoothstep(load / CONTACT_LOAD_TARGET)
-        return (mask * (1 - (target - contact).abs())).sum(-1) / (mask.sum(-1) + 1e-6)
+        in_region_load = (valid & inside).to(state.dtype) * contact
+        return in_region_load.sum(-1) / (valid.to(state.dtype).sum(-1) + 1e-6)
 
     def reference_tracking(self, state, ids, local, edge):
         """Decaying match to the retargeted approach pose; zero once inside the intent band."""

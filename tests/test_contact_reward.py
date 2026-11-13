@@ -60,13 +60,32 @@ def test_contact_match_rises_with_in_region_force_and_saturates(weight):
     assert scores[3] == scores[4]
 
 
-def test_out_of_region_force_reduces_contact_match():
+def test_out_of_region_fingers_do_not_contribute_with_or_without_load():
     reward, state, ids, local = _contact_case(edge=(0.04,) * 5, confidence=(0, 1, 0, 0, 0))
     scores = []
     for load in (0.0, 0.25, CONTACT_LOAD_TARGET):
         normal_load = torch.tensor([[100.0, load, 100.0, 100.0, 100.0, 0.0, 0.0]])
         scores.append(reward.contact_match(state, ids, _info(normal_load), local).item())
-    assert scores == pytest.approx([1.0, 0.5, 0.0], abs=2e-6)
+    assert scores == pytest.approx([0.0, 0.0, 0.0], abs=2e-6)
+
+
+def test_contact_match_is_monotone_along_contact_forming_approach():
+    scores = []
+    potential_contact_terms = []
+    for edge, load in ((0.05, 0.0), (0.01, 0.0), (-0.005, 0.0), (-0.005, 0.25), (-0.005, 0.5)):
+        reward, state, ids, local = _contact_case(edge=(edge, 0.04, 0.04, 0.04, 0.04),
+                                                   confidence=(1, 0, 0, 0, 0))
+        normal_load = torch.tensor([[load, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+        info = _info(normal_load)
+        score = reward.contact_match(state, ids, info, local).item()
+        _, terms = reward.potential(state, initial_endpoint_task(state), ids, None, info, local)
+        scores.append(score)
+        potential_contact_terms.append(0.5 * terms["contact_match"].item())
+
+    assert scores == pytest.approx([0.0, 0.0, 0.0, 0.5, 1.0], abs=1e-6)
+    assert scores[0] == 0.0
+    assert all(after >= before for before, after in zip(scores, scores[1:]))
+    assert all(after >= before for before, after in zip(potential_contact_terms, potential_contact_terms[1:]))
 
 
 def test_contact_match_has_positive_force_gradient_before_bearing():
@@ -89,11 +108,11 @@ def test_contact_labels_respect_neutral_band_and_confidence_boundary():
     )
     load = torch.tensor([[0.5, 0.5, 0.0, 0.0, 0.0, 100.0, 100.0]])
     score = reward.contact_match(state, ids, _info(load), local)
-    torch.testing.assert_close(score, torch.tensor([2.0 / (2.0 + 1e-6)]))
+    torch.testing.assert_close(score, torch.tensor([1.0 / (3.0 + 1e-6)]))
     load[0, 1] = 0.0
     torch.testing.assert_close(reward.contact_match(state, ids, _info(load), local), score)
     load[0, 2] = CONTACT_LOAD_TARGET
-    assert reward.contact_match(state, ids, _info(load), local).item() == pytest.approx(0.5, abs=1e-6)
+    assert reward.contact_match(state, ids, _info(load), local).item() == pytest.approx(1.0 / 3.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("confidence, edge", [((0.0,) * 5, (-0.005,) * 5), ((1.0,) * 5, (0.01,) * 5)])
