@@ -67,6 +67,7 @@ class Config:
     wall_checkpoint_minutes: float = 10.0
     wm_batch_size: int | None = None
     actor_batch_size: int | None = None
+    contact_trust_min: float = 0.0
     snapshot_capacity: int = 2048
     dynamic_starts: bool = True
     carry_starts: bool = True

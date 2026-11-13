@@ -28,6 +28,18 @@ PREVIOUS_P = slice(26, 29)
 PREVIOUS_Q = slice(29, 33)
 SEGMENT_HOLD = 33
 ENDPOINT_TASK_DIM = 34
+CONTACT_LOAD_TARGET = 0.5
+CONTACT_ABSENT_LOAD = 0.05
+CONTACT_ABSENT_STEPS = 10
+
+
+def contact_absence_step(counter, survival, edge, confidence, normal_load, weight):
+    """Truncate imagination after consecutive missing expected contacts, without a cost."""
+    expected = ((confidence > 0.05) & (edge <= 0.02)).any(-1)
+    absent = expected & (normal_load[..., :5].sum(-1) / weight < CONTACT_ABSENT_LOAD)
+    counter = torch.where(absent, counter + 1, torch.zeros_like(counter))
+    survival = survival * (counter < CONTACT_ABSENT_STEPS).to(survival.dtype)
+    return counter, survival
 
 
 def initial_endpoint_task(state):
@@ -178,9 +190,9 @@ class EndpointRewards(ObjectRewards):
     * Approach uses the confidence-weighted fingertip distance to the intent
       region *boundary* with a near-linear kernel, so the far field keeps a
       gradient and the hand is not rewarded for touching arbitrary surface.
-    * There is no time-gated "press harder" cost. Load is only rewarded through
-      physical effect (hand support, table unloading) and low-speed in-region
-      contact; off-intent contact, impact and pre-grasp object drift are costed.
+    * There is no time-gated "press harder" cost. Saturating continuous load
+      rewards correct contact before bearing, alongside physical support and
+      low-speed in-region contact. Off-intent load, impact and drift are costed.
     """
 
     require_opposition = False
@@ -208,12 +220,27 @@ class EndpointRewards(ObjectRewards):
         return apply(conj(state[..., st.OQ])[..., None, :].expand(*points.shape[:-1], 4),
                      points - state[..., None, st.OP])
 
-    def intent_terms(self, state, ids, local):
+    def intent_terms(self, state, ids, local, signed=False):
         intent = self._intent(ids)
-        distance, edge = intent_edge_distance(self._tips(state, local), intent)
+        tips = self._tips(state, local)
+        distance, edge = intent_edge_distance(tips, intent)
+        if signed:
+            # Contact labels need the signed boundary; keep existing smooth rewards unchanged.
+            anchors = intent[..., :15].reshape(*intent.shape[:-1], 5, 3)
+            edge = (tips - anchors).norm(dim=-1) - intent[..., 30:35]
         confidence = intent[..., 35:40].clamp_min(0) * (intent[..., 35:40] > 0.05)
         weights = confidence / confidence.sum(-1, keepdim=True).clamp_min(1e-6)
         return distance, edge, weights
+
+    def contact_match(self, state, ids, info, local):
+        """Match geometric contact labels with differentiable, weight-normalised force."""
+        _, edge, _ = self.intent_terms(state, ids, local, signed=True)
+        valid = self._intent(ids)[..., 35:40] > 0.05
+        mask = (valid & ((edge <= 0) | (edge >= 0.02))).to(state.dtype)
+        target = (edge <= 0).to(state.dtype)
+        load = info["normal_load"][..., :5].clamp_min(0) / info["weight"].clamp_min(0.01)[..., None]
+        contact = smoothstep(load / CONTACT_LOAD_TARGET)
+        return (mask * (1 - (target - contact).abs())).sum(-1) / (mask.sum(-1) + 1e-6)
 
     def reference_tracking(self, state, ids, local, edge):
         """Decaying match to the retargeted approach pose; zero once inside the intent band."""
@@ -273,10 +300,15 @@ class EndpointRewards(ObjectRewards):
         phi = 1.0 * reach + 0.5 * affordance + 0.3 * good + support + 1.2 * progress + 0.7 * hold
         reference = self.reference_tracking(state, ids, local, edge)
         phi = phi + 0.5 * reference
+        contact_match = self.contact_match(state, ids, info, local)
+        thumb_valid = (self._intent(ids)[..., 35] > 0.05).to(state.dtype)
+        contact_opposition = info["opposed"] * thumb_valid
+        phi = phi + 0.5 * contact_match + 0.3 * contact_opposition
         return phi, dict(reach=reach, opposition=torch.zeros_like(reach), bearing=bearing,
                          affordance=affordance, affordance_valid=affordance_valid,
                          intent_contact=good, support=support, path=progress,
-                         hold=task[..., FINAL_HOLD], reference_tracking=reference)
+                         hold=task[..., FINAL_HOLD], reference_tracking=reference,
+                         contact_match=contact_match, contact_opposition=contact_opposition)
 
     def cost(self, state, before, action, task, ids, geometry, info, local=None):
         local = self.geometry.local(state, geometry) if local is None else local

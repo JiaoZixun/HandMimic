@@ -33,7 +33,9 @@ from .object_task import (
     features,
     update_task,
 )
-from .endpoint_task import ENDPOINT_TASK_DIM, EndpointRewards, endpoint_features, update_endpoint_task
+from .endpoint_task import (
+    ENDPOINT_TASK_DIM, EndpointRewards, contact_absence_step, endpoint_features, update_endpoint_task,
+)
 from .replay import BatchedReplay
 from .schema import (
     OBJECT_CHECKPOINT_VERSION, object_metadata, check_object_checkpoint,
@@ -64,6 +66,13 @@ def lambda_targets(reward, done, value, gamma, lam):
         )
         result[i] = tail
     return result
+
+
+def actor_update_allowed(contact_trust_min, last_action_trust):
+    """A disabled gate always passes; missing trust waits for the existing validation."""
+    return contact_trust_min <= 0 or (
+        last_action_trust is not None and last_action_trust >= contact_trust_min
+    )
 
 
 class ObjectTrajectoryTrainer:
@@ -619,6 +628,8 @@ class ObjectTrajectoryTrainer:
                         gradient_return_difference=float(delta.mean()))
 
     def actor_update(self):
+        if not actor_update_allowed(self.cfg.contact_trust_min, getattr(self, "last_action_trust", None)):
+            return dict(actor_skipped_trust=1)
         b = self.replay.sample(
             self.cfg.actor_batch_size or self.cfg.batch_size,
             1,
@@ -637,6 +648,9 @@ class ObjectTrajectoryTrainer:
             dt=self.cfg.dt,
         )
         survival = state.new_ones(len(state))
+        if self.endpoint_mode:
+            contact_absent_steps = torch.zeros(len(state), device=state.device, dtype=torch.long)
+            contact_confidence = self.reward._intent(ids)[..., 35:40]
         objective = state.new_zeros(len(state))
         with frozen(self.wm, self.estimator, self.critic):
             for h in range(self.horizon):
@@ -657,6 +671,13 @@ class ObjectTrajectoryTrainer:
                 )
                 objective = objective + self.cfg.gamma**h * survival * value
                 survival = survival * alive
+                if self.endpoint_mode:
+                    local = self.reward.geometry.local(nxt, geometry)
+                    _, edge, _ = self.reward.intent_terms(nxt, ids, local, signed=True)
+                    contact_absent_steps, survival = contact_absence_step(
+                        contact_absent_steps, survival, edge, contact_confidence,
+                        info["normal_load"], info["weight"],
+                    )
                 history = torch.cat((history[:, 1:], self.feature_fn(nxt, memory)[:, None]), 1)
                 state, task, old_info = nxt, memory, info
             objective = objective + self.cfg.gamma**self.horizon * survival * self.critic(
@@ -676,7 +697,7 @@ class ObjectTrajectoryTrainer:
             if not torch.isfinite(norm):
                 raise FloatingPointError("nonfinite object Actor gradient")
             self.oa.step()
-        metrics = dict(actor_loss=float(loss.detach()), actor_grad=float(norm))
+        metrics = dict(actor_loss=float(loss.detach()), actor_grad=float(norm), actor_skipped_trust=0)
         if self.ok is not None:
             # Updated after the Actor step: stepping it inside the rollout would modify
             # weights the BPTT graph still needs for backward.
@@ -832,6 +853,7 @@ class ObjectTrajectoryTrainer:
                     metrics.update(self.validate_gradient())
                 metrics["diagnostic_seconds"] = self.sync_time() - diagnostic_started
                 actor_started = time.monotonic()
+                metrics["actor_skipped_trust"] = 0
                 if iteration >= self.cfg.warmup_iterations:
                     metrics["critic_loss"] = 0.0 if self.cfg.endpoint_adapter_only else self.critic_update()
                     for _ in range(self.cfg.actor_updates):
