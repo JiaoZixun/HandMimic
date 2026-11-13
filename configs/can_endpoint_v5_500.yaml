@@ -16,7 +16,9 @@ actor_updates: 1
 batch_size: 512
 wm_batch_size: 512
 actor_batch_size: 512
-contact_trust_min: 0.6
+# v4's action_response_trust peaked at 0.55, so 0.6 would have blocked every
+# Actor update. 0.5 keeps the gate meaningful without stalling the run.
+contact_trust_min: 0.5
 wm_window: 8
 critic_window: 8
 horizon: 32
