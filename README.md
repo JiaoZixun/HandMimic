@@ -1,5 +1,7 @@
 # HandMimic
 
+新增 DexEffect 两阶段接触实验入口 `scripts/hm two-stage`：沿用 MANO/七手表面的 **18 部位 × 掌侧 P / 侧面 L / 背侧 D**，增加物体系区域—斑块映射；阶段 A 固定物体、在线 WM/BPTT 和低速接触反馈，阶段 B 从真实 A 快照释放物体、先做真实 PPO。首轮物理执行支持 Inspire，七手数据接口保留缺指掩码。实现、检查记录和命令见 [两阶段实施记录](docs/DexEffect_Two_Stage_Implementation.md)，设计依据为 [实验计划](docs/DexEffect_Two_Stage_Contact_Experiment_Plan.md)。本次只修改代码、准备缓存和执行回归检查，未启动训练。
+
 当前 `supermimic-three-stage-grasp` 分支新增 `endpoint_trajectory`：物体轨迹与静态 HOI 接触区域交集输入共享策略，输出 24 维指尖/掌心目标，经形态专属小网络生成 qpos/PD 目标，由 WM/BPTT 优化。接触方式和夹持松紧由任务反馈学习，不强制对侧握持。单物体首轮配置为 `configs/can_endpoint_trajectory_500.yaml`；实现、数据预处理、迁移训练及正式训练/评估命令见 [端点任务方案](docs/SUPERMIMIC_THREE_STAGE_GRASP.md#8-共性端点策略与形态专属-qpos-适配器当前实现)。
 
 当前 `origin-supermimic` 分支的正式方案为**原始 SuperMimic 纯运动跟踪适配**：

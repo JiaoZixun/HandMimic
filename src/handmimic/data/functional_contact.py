@@ -190,7 +190,7 @@ def gaussian(distance, sigma):
 
 
 def object_contact_field(object_points, hand_points, partition, sigma, neighbors=32,
-                         hand_normals=None):
+                         hand_normals=None, object_normals=None):
     """Independent region channels, max of Gaussian surface evidence per channel.
 
     Queries use nearby area-sampled hand surface points; the surface sampling and
@@ -203,6 +203,13 @@ def object_contact_field(object_points, hand_points, partition, sigma, neighbors
     evidence = gaussian(distance, sigma)
     if hand_normals is not None:
         evidence *= facing_weight(hand_points[indices], hand_normals[indices], object_points[:, None])
+    if object_normals is not None:
+        evidence *= facing_weight(
+            object_points[:, None], object_normals[:, None], hand_points[indices]
+        )
+        if hand_normals is not None:
+            opposing = -(hand_normals[indices] * object_normals[:, None]).sum(-1)
+            evidence *= np.clip((opposing - .25) / .5, 0, 1)
     field = (evidence[..., None] * partition[indices]).max(1)
     return field.astype(np.float32)
 

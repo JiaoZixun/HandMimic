@@ -24,6 +24,7 @@ class WorldModel(nn.Module):
         substeps=10,
         projected_friction=False,
         smooth_actions=False,
+        conditioning_dim=0,
     ):
         super().__init__()
         self.dt = dt
@@ -31,16 +32,17 @@ class WorldModel(nn.Module):
         self.substeps = substeps
         self.projected_friction = projected_friction
         self.smooth_actions = smooth_actions
+        self.conditioning_dim = conditioning_dim
         channels = 5 if projected_friction else 4
         self.contact_channels = channels
         self.shape_encoder = mlp(st.GEOMETRY_DIM, 64, 128, 2)
         self.hand = mlp(
-            st.FEATURE_DIM + st.ACTION_DIM + 13 + st.CONTEXT_DIM + 64, st.HAND_DELTA_DIM, hidden
+            st.FEATURE_DIM + st.ACTION_DIM + 13 + st.CONTEXT_DIM + 64 + conditioning_dim, st.HAND_DELTA_DIM, hidden
         )
         self.contact = mlp(
-            st.FEATURE_DIM + st.ACTION_DIM + 13 + st.CONTEXT_DIM + 64 + 112, channels * 6, hidden, 2
+            st.FEATURE_DIM + st.ACTION_DIM + 13 + st.CONTEXT_DIM + 64 + 112 + conditioning_dim, channels * 6, hidden, 2
         )
-        self.table = mlp(13 + st.CONTEXT_DIM + 64, 4, 128, 2)
+        self.table = mlp(13 + st.CONTEXT_DIM + 64 + conditioning_dim, 4, 128, 2)
         self.failure = mlp(st.FEATURE_DIM + 64, 1, 64, 2)
         self.hand_correction = mlp(6 * 7, st.HAND_DELTA_DIM, 128, 2)
         for head in (self.hand, self.hand_correction):
@@ -67,7 +69,11 @@ class WorldModel(nn.Module):
         elif variant != "contact_rigid":
             raise ValueError(f"unknown WM variant: {variant}")
 
-    def contact_effect(self, s, hand, action, context, geometry, targets):
+    def contact_effect(self, s, hand, action, context, geometry, targets, conditioning=None):
+        conditioning = (
+            s.new_zeros(*s.shape[:-1], self.conditioning_dim)
+            if conditioning is None else conditioning
+        )
         local = self.interaction.local(hand, geometry)
         cp, cv, omega = st.com_state(s, context)
         point_velocity = (local["points"] - self.interaction.candidates(s)) / self.dt
@@ -86,6 +92,7 @@ class WorldModel(nn.Module):
                 context,
                 self.shape_encoder(geometry),
                 local_features,
+                conditioning,
             ),
             -1,
         )
@@ -99,6 +106,7 @@ class WorldModel(nn.Module):
                 s[..., st.OW],
                 context,
                 self.shape_encoder(geometry),
+                conditioning,
             ),
             -1,
         )
@@ -210,15 +218,21 @@ class WorldModel(nn.Module):
             self._step, mode=None if mode == "default" else mode, backend=backend, dynamic=False
         )
 
-    def step(self, s, action, context, geometry, return_info=False, targets=None):
+    def step(self, s, action, context, geometry, return_info=False, targets=None, conditioning=None):
         function = getattr(self, "_step_fn", self._step)
-        return function(s, action, context, geometry, return_info, targets)
+        return function(s, action, context, geometry, return_info, targets, conditioning)
 
-    def _step(self, s, action, context, geometry, return_info=False, targets=None):
+    def _step(self, s, action, context, geometry, return_info=False, targets=None, conditioning=None):
         targets = (
             st.targets_tensor(s, action, smooth=self.smooth_actions) if targets is None else targets
         )
-        x = torch.cat((st.features(s), action, targets, context, self.shape_encoder(geometry)), -1)
+        conditioning = (
+            s.new_zeros(*s.shape[:-1], self.conditioning_dim)
+            if conditioning is None else conditioning
+        )
+        x = torch.cat(
+            (st.features(s), action, targets, context, self.shape_encoder(geometry), conditioning), -1
+        )
         # Stable actuator-response prior supplies a cold-start hand gradient.
         # Residuals and contact correction are fitted to real simulator transitions.
         from ..rotations import exp, normalize, mul, conj, log
@@ -244,7 +258,7 @@ class WorldModel(nn.Module):
             -1,
         )
         hand = st.integrate_hand(prior, self.hand(x), action, 0.0, targets)
-        info = self.contact_effect(s, hand, action, context, geometry, targets)
+        info = self.contact_effect(s, hand, action, context, geometry, targets, conditioning)
         # The same local interactions also correct contact-constrained hand motion.
         scale = (context[..., 0] * 9.81 * self.dt).clamp_min(1e-6)
         feedback = torch.cat(

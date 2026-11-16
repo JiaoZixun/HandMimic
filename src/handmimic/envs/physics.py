@@ -31,13 +31,16 @@ class HandObjectEnv:
         substeps=10,
         smooth_actions=False,
         capture_control=True,
+        model=None,
     ):
         self.n, self.device, self.backend = num_envs, torch.device(device), backend
         self.substeps, self.dt = substeps, dt
         self.smooth_actions = smooth_actions
         self.capture_control = capture_control
         self.control_graph = None
-        self.model = mujoco.MjModel.from_xml_path(str(Path(scene).resolve()))
+        self.model = (
+            model if model is not None else mujoco.MjModel.from_xml_path(str(Path(scene).resolve()))
+        )
         self.model.opt.timestep = dt / substeps
         # The generated scene uses condim=3 everywhere, which has no rolling or
         # torsional resistance: a can lying on its side never comes to rest. Give
@@ -220,6 +223,7 @@ class HandObjectEnv:
             else:
                 self._warp_substeps()
         for _ in range(self.substeps if self.backend == "native" else 0):
+            self._before_substep()
             s = self.state()
             force = (400 * (p - s[:, st.WP]) - 40 * s[:, st.WV]).clamp(-60, 60)
             # Quaternion error and free-joint angular velocity are both in body frame.
@@ -234,6 +238,7 @@ class HandObjectEnv:
                     d.xfrc_applied[self.root] = wrench[i].cpu().numpy()
                     mujoco.mj_step(self.model, d)
             self.contacts.collect()
+            self._after_substep()
         self.memory = torch.cat((p, q, j, action_memory.clamp(-1, 1)), -1).detach()
         after = self.state()
         valid = torch.isfinite(after).all(-1) & (after[:, :50].abs().max(-1).values < 1e3)
@@ -250,6 +255,12 @@ class HandObjectEnv:
         info = self.contacts.read()
         info.update(valid=valid, targets=targets, clearance=self.clearance(after))
         return after, info
+
+    def _before_substep(self):
+        """Optional task-specific force/constraint hook; legacy scenes need none."""
+
+    def _after_substep(self):
+        """Optional substep contact logging hook."""
 
     def clearance(self, states):
         q = states[:, st.OQ][:, None, :]

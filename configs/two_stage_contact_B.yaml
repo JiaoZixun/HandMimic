@@ -1,0 +1,25 @@
+# E2/E3: actual A handovers, real PPO baseline, direct zero-assistance release.
+# handovers.pt must contain successful real A states; an empty pool is rejected.
+stage: B
+hand: inspire
+stage_a_checkpoint: runs/two_stage_contact_A_002_seed1729/latest.pt
+handover_pool: runs/two_stage_contact_A_002_seed1729/handovers.pt
+functional_cache: artifacts/functional_contact_002_palmar_v2_20261116
+cache: artifacts/two_stage_contact_002_v1
+reference_cache: artifacts/object_reference_002_v3
+device: cuda:0
+backend: warp
+seed: 1729
+num_envs: 256
+iterations: 500
+collect_steps: 64
+wm_window: 8
+imagination_horizon: 4
+wm_updates: 8
+batch_size: 256
+replay_capacity: 32768
+stage_b_method: ppo
+release_mode: direct
+full_episode_probability: 0.25
+near_feedback: true
+run_dir: runs/two_stage_contact_B_002_seed1729

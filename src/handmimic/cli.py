@@ -79,6 +79,10 @@ def doctor(cfg):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "two-stage":
+        from .two_stage.cli import main as two_stage_main
+
+        return two_stage_main(sys.argv[2:])
     a = parser().parse_args()
     keys = ("device", "backend", "object_id", "num_envs", "iterations", "run_dir")
     cfg = Config.load(a.config, **{k: getattr(a, k, None) for k in keys})
