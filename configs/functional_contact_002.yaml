@@ -4,7 +4,8 @@ mano_model: /data1/jiaozx/manopth/mano/models/MANO_RIGHT.pkl
 dex_retargeting: /data1/jiaozx/dex-retargeting
 aero_mjcf: /data1/jiaozx/DexEffect/third_party/mujoco_menagerie/tetheria_aero_hand_open/right_hand.xml
 manifest: artifacts/object_reference_002_v3/split_manifest.json
-output: artifacts/functional_contact_002_20261116
+output: artifacts/functional_contact_002_palmar_v2_20261116
+schema_version: functional_surface_v2
 seed: 1729
 sigma_m: 0.008
 object_samples: 2048

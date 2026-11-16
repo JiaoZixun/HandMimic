@@ -3,6 +3,7 @@ import numpy as np
 from handmimic.data.functional_contact import (
     SurfaceDistanceGrid, conditional_regions, finger_partition, gaussian,
     mano_partition, object_contact_field, palm_partition, soft_iou, taxonomy,
+    surface_sides, surface_partition, surface_taxonomy, facing_weight,
 )
 
 
@@ -71,7 +72,67 @@ def test_distance_grid_preserves_truncated_contact_support():
     surface = np.c_[x.ravel(), y.ravel(), np.zeros(x.size)]
     grid = SurfaceDistanceGrid(surface, .024)
     points = np.array([[0, 0, 0], [.0002, -.0003, .008], [0, 0, -.012], [0, 0, .2]])
-    distance, _ = grid.query(points)
+    distance, nearest = grid.query(points)
     np.testing.assert_allclose(distance[:3], [0, .008, .012], atol=1e-6)
+    np.testing.assert_allclose(nearest[:3, 2], 0, atol=1e-6)
+    assert np.isnan(nearest[3]).all()
     assert np.isinf(distance[3])
     assert gaussian(distance, .008)[-1] == 0
+
+
+def test_palmar_lateral_dorsal_surface_identity_survives_rigid_motion():
+    points = np.array([[0, .04, .01], [0, .04, -.01], [.01, .04, 0]])
+    normals = np.array([[0., 0, 1], [0, 0, -1], [1, 0, 0]])
+    wrist = np.zeros(3)
+    bases = np.array([[-.04, .08, 0], [.04, .08, 0]])
+    partition = np.zeros((3, 18), np.float32)
+    partition[:, 16] = 1
+    sides = surface_sides(points, normals, wrist, bases, [None]*5, partition)
+    np.testing.assert_array_equal(sides, [[1, 0, 0], [0, 0, 1], [0, 1, 0]])
+    rotation = np.array([[1, 0, 0], [0, -1, 0], [0, 0, -1]])
+    moved = surface_sides(points @ rotation+.3, normals @ rotation, wrist @ rotation+.3,
+                          bases @ rotation+.3, [None]*5, partition)
+    np.testing.assert_allclose(sides, moved)
+    full = surface_partition(partition, sides)
+    assert full.shape == (3, 54)
+    np.testing.assert_allclose(full.sum(-1), 1)
+    assert full.reshape(3, 18, 3)[1, :, 0].sum() == 0
+    assert len(surface_taxonomy()) == 54
+    assert sum(r["grasp_eligible"] for r in surface_taxonomy()) == 18
+
+
+def test_dorsal_contact_cannot_match_palmar_contact_through_thin_finger():
+    # Both sides have exactly the same anatomical region and equal distance to
+    # their own object point. The opposite pad is also within the 24 mm kernel.
+    points = np.array([[0., 0, .005], [0, 0, -.005]])
+    normals = np.array([[0., 0, 1], [0, 0, -1]])
+    region = np.zeros((2, 18), np.float32)
+    region[:, 0] = 1
+    sides = np.array([[1, 0, 0], [0, 0, 1]])
+    objects = np.array([[0., 0, .006], [0, 0, -.006]])
+    labels = object_contact_field(objects, points, surface_partition(region, sides), .008,
+                                  hand_normals=normals).reshape(2, 18, 3)
+    assert labels[0, 0, 0] > .99
+    assert labels[1, 0, 2] > .99  # record genuine dorsal evidence independently
+    assert labels[1, :, 0].sum() == 0  # never turn it into a grasp target
+    assert labels[0, :, 2].sum() == 0
+
+
+def test_surface_facing_gate_rejects_away_facing_and_invalid_targets():
+    points = np.zeros((4, 3))
+    normals = np.tile([0., 0, 1], (4, 1))
+    targets = np.array([[0, 0, .001], [0, 0, -.001], [0, 0, 0], [np.nan]*3])
+    np.testing.assert_array_equal(facing_weight(points, normals, targets), [1, 0, 1, 0])
+
+
+def test_curved_reference_finger_uses_local_pad_direction():
+    wrist = np.zeros(3)
+    bases = np.array([[-.04, .08, 0], [.04, .08, 0]])
+    chain = np.array([[0., 0, 0], [0, .04, 0], [0, .08, .04]])
+    pad = np.array([0., -1, 1])/np.sqrt(2)
+    points = np.array([0., .06, .02]) + np.array([1, -1])[:, None]*.005*pad
+    normals = np.array([pad, -pad])
+    partition = np.zeros((2, 18), np.float32)
+    partition[:, 3] = 1
+    sides = surface_sides(points, normals, wrist, bases, [None, chain, None, None, None], partition)
+    np.testing.assert_allclose(sides, [[1, 0, 0], [0, 0, 1]], atol=1e-6)

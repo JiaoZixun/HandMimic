@@ -13,12 +13,16 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 
 import cv2
 import numpy as np
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from handmimic.data.functional_contact import CONTACT_SCHEMA
 
 
 async def browser_check(config, report, output):
@@ -100,6 +104,9 @@ async def browser_check(config, report, output):
                     await evaluate("$('region').value='0';$('mode').value='partition';$('objectMode').value='target';$('showHand').checked=false;render();")
                     assert await evaluate("Array.from(objectColors(scene.hands[1],0)).every(Number.isFinite)")
                     await evaluate("$('showHand').checked=true;$('region').value='-1';$('mode').value='contact';$('objectMode').value='actual';yaw=.18;pitch=-.12;frame=Math.floor(DATA.frames.length/2);$('time').value=frame;render();")
+                    for side in range(4):
+                        assert await evaluate(f"$('side').value='{side}';render();scene.hands.every(h=>Array.from(objectColors(h,0)).every(Number.isFinite)&&Array.from(handColors(h,0)).every(Number.isFinite))")
+                    await evaluate("$('side').value='0';render();")
                     await evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
                     screenshot = await call("Page.captureScreenshot", dict(format="png"))
                     (output / f"{key}_browser.png").write_bytes(base64.b64decode(screenshot["data"]))
@@ -112,6 +119,7 @@ async def browser_check(config, report, output):
                     results.append(dict(source=source, **info, playback_advanced=True,
                                         object_target_toggle=True, region_toggle=True, camera_changed=True,
                                         all_frames_fit_shared_camera=fit))
+                    results[-1]["surface_side_toggle"] = True
                 if errors:
                     raise RuntimeError(errors)
         finally:
@@ -133,8 +141,12 @@ def main():
     config = yaml.safe_load(Path(args.config).read_text())
     output = Path(config["output"])
     report = json.loads((output / "report.json").read_text())
-    checks = dict(clips=len(report["clips"]), frames=0, hand_tracks=0, videos=[], browser=[],
+    assert report["schema_version"] == CONTACT_SCHEMA
+    checks = dict(schema_version=CONTACT_SCHEMA, surface_zones={},
+                  clips=len(report["clips"]), frames=0, hand_tracks=0, videos=[], browser=[],
                   observed_limit_violation=0.0, observed_mimic_residual=0.0)
+    side_mass = {name: np.zeros(3, np.float64) for name in ("mano", *config["hands"])}
+    surface_match = {}
     rules = {}
     for name, spec in config["hands"].items():
         if name == "aero":
@@ -146,11 +158,31 @@ def main():
         rules[name] = ET.parse(urdf).getroot().findall("joint")
     for name in ("mano", *config["hands"]):
         with np.load(output / "surfaces" / f"{name}.npz") as surface:
+            assert str(surface["schema_version"]) == CONTACT_SCHEMA
             weights = surface["partition"]
             assert weights.shape[-1] == 18 and weights.min() >= 0
             np.testing.assert_allclose(weights.sum(-1), 1, atol=1e-5)
+            sides = surface["side_weights"]
+            np.testing.assert_allclose(sides.sum(-1), 1, atol=1e-5)
+            assert sides.min() >= 0
+            assert not np.any((sides[:, 0] > 0) & (sides[:, 2] > 0))
+            full = surface["surface_partition"].reshape(-1, 18, 3)
+            np.testing.assert_allclose(full, weights[..., None]*sides[:, None, :], atol=1e-6)
+            assert np.count_nonzero(sides[:, 0] > .9) > 0
+            assert np.count_nonzero(sides[:, 2] > .9) > 0
+            supported = np.ones(18, bool) if name == "mano" else surface["support_mask"]
+            assert (full.sum(0) > 1e-5).sum() == 3*supported.sum()
+            checks["surface_zones"][name] = dict(
+                supported_regions=int(supported.sum()),
+                supported_surface_channels=int(3*supported.sum()),
+                vertex_side_mass_fraction=sides.mean(0).tolist())
             if name != "mano":
                 np.testing.assert_allclose(surface["sample_partition"].sum(-1), 1, atol=1e-5)
+                sample_sides = surface["sample_side_weights"]
+                np.testing.assert_allclose(sample_sides.sum(-1), 1, atol=1e-5)
+                np.testing.assert_allclose(surface["sample_surface_partition"].reshape(-1, 18, 3),
+                                           surface["sample_partition"][..., None]*sample_sides[:, None, :], atol=1e-6)
+                checks["surface_zones"][name]["sample_area_side_fraction"] = sample_sides.mean(0).tolist()
                 assert np.max(weights[:, ~surface["support_mask"]], initial=0) == 0
     for clip in report["clips"]:
         directory = output / "sequences" / clip["source"].split("/")[-1]
@@ -158,16 +190,46 @@ def main():
         checks["frames"] += count
         with np.load(directory / "mano.npz") as mano:
             assert mano["vertices"].shape == (count, 778, 3)
+            for prefix in ("", "sample_"):
+                partition = mano[f"{prefix}partition"]
+                sides = mano[f"{prefix}side_weights"]
+                assert partition.min() >= 0 and sides.min() >= 0
+                np.testing.assert_allclose(partition.sum(-1), 1, atol=1e-5)
+                np.testing.assert_allclose(sides.sum(-1), 1, atol=1e-5)
+                assert not np.any((sides[:, 0] > 0) & (sides[:, 2] > 0))
+                np.testing.assert_allclose(mano[f"{prefix}surface_partition"].reshape(-1, 18, 3),
+                                           partition[..., None]*sides[:, None, :], atol=1e-6)
+            target_surface = mano["object_surface_field"]
             frames = mano["source_frames"]
             assert np.all(np.diff(frames) == 1)
             for name in ("mano", *config["hands"]):
                 with np.load(directory / f"{name}.npz") as data:
+                    assert str(data["schema_version"]) == CONTACT_SCHEMA
                     field = data["object_field"]
                     assert field.shape == (count, config["object_samples"], 18)
                     assert np.isfinite(field).all() and field.min() >= 0 and field.max() <= 1
+                    surface_field = data["object_surface_field"]
+                    assert surface_field.shape == (count, config["object_samples"], 54)
+                    assert np.isfinite(surface_field).all() and surface_field.min() >= 0 and surface_field.max() <= 1
+                    side_mass[name] += surface_field.reshape(count, -1, 18, 3).sum((0, 1, 2), dtype=np.float64)
+                    np.testing.assert_array_equal(field, surface_field.reshape(count, -1, 18, 3)[..., 0])
+                    with np.load(output / "surfaces" / f"{name}.npz") as surface:
+                        side_weights = data["side_weights"] if name == "mano" else surface["side_weights"]
+                        np.testing.assert_allclose(data["vertex_grasp_contact"],
+                                                   data["vertex_contact"]*side_weights[None, :, 0], atol=1e-6)
+                        assert np.max(data["vertex_grasp_contact"][:, side_weights[:, 0] == 0], initial=0) == 0
                     assert np.array_equal(data["source_frames"], frames)
                     if name != "mano":
+                        # Match complete anatomical identities, retaining P/L/D.
+                        matched = surface_match.setdefault(name, {}).setdefault(
+                            clip["split"], dict(intersection=np.zeros((18, 3), np.float64),
+                                                union=np.zeros((18, 3), np.float64)))
+                        matched["intersection"] += np.minimum(target_surface, surface_field).sum(
+                            (0, 1), dtype=np.float64).reshape(18, 3)
+                        matched["union"] += np.maximum(target_surface, surface_field).sum(
+                            (0, 1), dtype=np.float64).reshape(18, 3)
                         assert np.max(np.abs(field[..., ~data["support_mask"]]), initial=0) == 0
+                        assert np.max(np.abs(surface_field.reshape(count, -1, 18, 3)[..., ~data["support_mask"], :]), initial=0) == 0
                         assert float(data["max_limit_violation"]) < 1e-6
                         assert float(data["max_mimic_error"]) < 1e-6
                         assert len(data["qpos"]) == count
@@ -214,6 +276,20 @@ def main():
         checks["videos"].append(dict(source=source, frames=total, fps=fps, all_frames_decoded=True))
     if args.browser:
         checks["browser"] = asyncio.run(browser_check(config, report, output))
+    checks["object_evidence_side_fraction"] = {
+        name: (mass/max(mass.sum(), 1e-12)).tolist() for name, mass in side_mass.items()}
+    checks["supported_surface_match"] = {}
+    for name, splits in surface_match.items():
+        with np.load(output / "surfaces" / f"{name}.npz") as surface:
+            support = surface["support_mask"]
+        checks["supported_surface_match"][name] = {}
+        for split, matched in splits.items():
+            intersection = matched["intersection"][support].sum(0)
+            union = matched["union"][support].sum(0)
+            checks["supported_surface_match"][name][split] = dict(
+                micro_iou=float(intersection.sum()/max(union.sum(), 1e-12)),
+                side_micro_iou=(intersection/union.clip(1e-12)).tolist())
+    checks["palmar_only_verified"] = True
     (output / "validation.json").write_text(json.dumps(checks, indent=2))
     print(json.dumps(checks, indent=2))
 

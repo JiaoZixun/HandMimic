@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from numba import njit
 
-from .data.functional_contact import COLORS, FINGERS
+from .data.functional_contact import COLORS, FINGERS, CONTACT_SCHEMA
 from .data.morphology import transform
 from .data.retarget import recipe
 
@@ -58,12 +58,16 @@ def text(image, value, xy, scale=.55, color=(35, 39, 47)):
     cv2.putText(image, str(value), xy, cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
 
 
-def color_surface(partition, contact=None, field=None):
+def color_surface(partition, contact=None, field=None, sides=None):
     if field is not None:
         strength = field.max(-1)
         color = field @ COLORS / field.sum(-1, keepdims=True).clip(1e-8)
         return ((1-strength[:, None])*np.array([217, 222, 229]) + strength[:, None]*color*255).astype(np.float32)
     color = partition @ COLORS
+    if sides is not None:
+        # Retain anatomical identity while making the dorsal surface unmistakable.
+        color = (sides[:, :1]*color + sides[:, 1:2]*(.65*color+.35*np.array([.9, .65, .2]))
+                 + sides[:, 2:3]*(.15*color+.85*np.array([.25, .28, .34])))
     if contact is None:
         return (color*255).astype(np.float32)
     return ((1-contact[:, None])*np.array([220, 224, 231]) + contact[:, None]*color*255).astype(np.float32)
@@ -76,7 +80,7 @@ def project(vertices, basis, center, scale, width, height):
 
 
 def render_panel(vertices, faces, partition, basis, center, width=500, height=460,
-                 contact=None, object_data=None, labels=False, scale=None):
+                 contact=None, object_data=None, labels=False, scale=None, sides=None):
     image = np.full((height, width, 3), 249, np.uint8)
     depth = np.full((height, width), -1e10, np.float32)
     if scale is None:
@@ -84,7 +88,7 @@ def render_panel(vertices, faces, partition, basis, center, width=500, height=46
         extent = max(np.ptp(p[:, 0]), np.ptp(p[:, 1]), .18)
         scale = min(width, height)*.78/extent
     positions = project(vertices, basis, center, scale, width, height)
-    colors = color_surface(partition, contact)
+    colors = color_surface(partition, contact, sides=sides)
     # Smooth shading estimated from area-weighted normals, applied equally to all hands.
     tri = vertices[faces]
     normal = np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0])
@@ -94,7 +98,8 @@ def render_panel(vertices, faces, partition, basis, center, width=500, height=46
     vn /= np.linalg.norm(vn, axis=-1, keepdims=True).clip(1e-12)
     shade = .70+.30*np.abs(vn @ basis[:, 2])
     colors *= shade[:, None]
-    _raster(image, depth, positions, faces.astype(np.int32), colors, _boundaries(partition, faces))
+    boundary_partition = partition if sides is None else (partition[:, :, None]*sides[:, None, :]).reshape(-1, 54)
+    _raster(image, depth, positions, faces.astype(np.int32), colors, _boundaries(boundary_partition, faces))
     if object_data is not None:
         ov, of, field = object_data
         oc = color_surface(None, field=field)
@@ -106,16 +111,27 @@ def render_panel(vertices, faces, partition, basis, center, width=500, height=46
             if weight.max() < .25:
                 continue
             mask = weight > max(.3, weight.max()*.65)
-            # Choose the front half of each zone, then its weighted center.
-            ids = np.flatnonzero(mask)
-            front = ids[positions[ids, 2] >= np.median(positions[ids, 2])]
-            point = np.average(positions[front], axis=0, weights=weight[front])
+            # Prefer visible, camera-facing surface points. A front-half average
+            # includes cylindrical sidewalls and can mislabel a visible pad L.
+            xy = np.rint(positions[:, :2]).astype(int)
+            inside = ((xy >= 0) & (xy < [width, height])).all(-1)
+            visible = np.zeros(len(vertices), bool)
+            ids = np.flatnonzero(inside)
+            visible[ids] = positions[ids, 2] >= depth[xy[ids, 1], xy[ids, 0]]-.003
+            front = np.flatnonzero(mask & visible & (vn @ basis[:, 2] > .25))
+            if not len(front):
+                continue
+            importance = weight[front]*np.clip(vn[front] @ basis[:, 2], 0, 1)**4
+            point = np.average(positions[front], axis=0, weights=importance)
             x, y = int(point[0]), int(point[1])
             if not (12 <= x < width-14 and 35 <= y < height-12):
                 continue
             cv2.circle(image, (x, y), 10, (255, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(image, (x, y), 10, (40, 40, 40), 1, cv2.LINE_AA)
-            text(image, region+1, (x-4 if region < 9 else x-8, y+4), .36)
+            label = str(region+1)
+            if sides is not None:
+                label += "PLD"[np.average(sides[front], axis=0, weights=importance).argmax()]
+            text(image, label, (x-8 if region < 9 else x-11, y+4), .30)
     return image
 
 
@@ -130,7 +146,7 @@ def _canonical(joints):
 
 
 def legend(width=2000):
-    image = np.full((145, width, 3), 249, np.uint8)
+    image = np.full((170, width, 3), 249, np.uint8)
     for f, name in enumerate(FINGERS):
         x = 20+f*(width//5)
         text(image, name.upper(), (x, 22), .55)
@@ -140,6 +156,7 @@ def legend(width=2000):
             cv2.rectangle(image, (x, y-12), (x+17, y+3), (COLORS[region]*255).astype(int).tolist(), -1)
             text(image, f"{region+1}: {role}", (x+24, y), .48)
     text(image, "PALM: 16 radial / thumb side     17 central     18 ulnar / little side", (20, 130), .55)
+    text(image, "P = palmar / grasp candidate    L = lateral / separate evidence    D = dorsal / excluded from grasp labels", (20, 155), .55)
     return image
 
 
@@ -159,13 +176,18 @@ def atlas(config, surfaces, output):
             cal = recipe(wrist, np.asarray(bases))
             basis = np.stack((-cal[:, 1], cal[:, 0], cal[:, 2]), -1)
         center = (vertices.min(0)+vertices.max(0))/2
-        panel = render_panel(vertices, surface["faces"], surface["partition"], basis, center,
-                             width=500, height=530, labels=True)
-        text(panel, name.upper(), (15, 28), .85)
-        if name in ("leap", "allegro"):
-            text(panel, "IDs 13-15: absent (no little finger)", (15, 510), .48)
-        panels.append(panel)
-    board = np.vstack((np.hstack(panels[:4]), np.hstack(panels[4:]), legend()))
+        views = []
+        for sign, side in ((1, "PALMAR VIEW"), (-1, "DORSAL VIEW")):
+            view = basis.copy()
+            view[:, [0, 2]] *= sign
+            panel = render_panel(vertices, surface["faces"], surface["partition"], view, center,
+                                 width=500, height=530, labels=True, sides=surface["side_weights"])
+            text(panel, f"{name.upper()} / {side}", (15, 28), .65)
+            if name in ("leap", "allegro"):
+                text(panel, "IDs 13-15: absent (no little finger)", (15, 510), .48)
+            views.append(panel)
+        panels.append(np.hstack(views))
+    board = np.vstack((*[np.hstack(panels[i:i+2]) for i in range(0, 8, 2)], legend()))
     cv2.imwrite(str(output / "functional_partition_atlas.png"), cv2.cvtColor(board, cv2.COLOR_RGB2BGR))
 
 
@@ -175,10 +197,11 @@ def _panel_frame(name, surface, track, gt, obj, t, basis, center, mode, width, h
     T = gt["object_pose"][t]
     ov = obj["vertices"] @ T[:3, :3].T+T[:3, 3]
     field = track["object_field"][t].astype(np.float32)[obj["vertex_sample"]]
-    contact = track["vertex_contact"][t].astype(np.float32) if mode == "contact" else None
+    contact = track["vertex_grasp_contact"][t].astype(np.float32) if mode == "contact" else None
+    sides = gt["side_weights"] if name == "mano" else surface["side_weights"]
     panel = render_panel(vertices, surface["faces"], partition, basis, center, width, height,
                          contact=contact, object_data=(ov, obj["faces"], field), labels=labels,
-                         scale=min(width, height)*.42/radius)
+                         scale=min(width, height)*.42/radius, sides=sides)
     text(panel, name.upper(), (12, 25), .7)
     # Object-only, enlarged inset exposes region mapping even when the hand occludes it.
     size = int(width*.30)
@@ -345,6 +368,8 @@ def write_html(config, key, source, surfaces, tracks, gt, obj, indices, basis, c
                     vertices=_pack(gt["vertices"][indices] if name == "mano" else surface["vertices"], "float32"),
                     partition=_pack(np.round((gt["partition"] if name == "mano" else surface["partition"])*255), "uint8"),
                     contact=_pack(np.round(track["vertex_contact"][indices].astype(np.float32)*255), "uint8"),
+                    sides=_pack(np.round((gt["side_weights"] if name == "mano" else surface["side_weights"])*255), "uint8"),
+                    object_surface_field=_pack(np.round(track["object_surface_field"][indices].astype(np.float32)*255), "uint8"),
                     object_field=_pack(np.round(track["object_field"][indices].astype(np.float32)*255), "uint8"))
         if name != "mano":
             hand.update(poses=_pack(track["poses"][indices], "float32"), links=_pack(surface["links"], "int32"),
@@ -359,6 +384,8 @@ def write_html(config, key, source, surfaces, tracks, gt, obj, indices, basis, c
 def render_experiment(config):
     output = Path(config["output"])
     surfaces = {name: _load(output / "surfaces" / f"{name}.npz") for name in ("mano", *config["hands"])}
+    if any(str(s.get("schema_version", "")) != CONTACT_SCHEMA for s in surfaces.values()):
+        raise ValueError("old functional labels have no palmar/dorsal identity; regenerate v2 data")
     obj = _load(output / "surfaces/object.npz")
     atlas(config, surfaces, output)
     report = json.loads((output / "report.json").read_text())
@@ -371,6 +398,8 @@ def render_experiment(config):
 
 def write_index(config, report, output):
     cards = []
+    clip_count = len(report["clips"])
+    frame_count = sum(clip["frames"] for clip in report["clips"])
     for source in config["visualize_sources"]:
         clip = next((c for c in report["clips"] if c["source"] == source), None)
         if clip is None:
@@ -397,8 +426,8 @@ def write_index(config, report, output):
       img{{width:100%;max-width:1100px;display:block;margin:auto}}a{{color:#1f60aa;margin-right:16px;line-height:2}}
       table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #e2e7ee;padding:9px;text-align:left}}small{{color:#56647b}}</style>
       <h1>MANO → 多形态灵巧手：功能接触分区</h1>
-      <p>26 条序列 · 1,719 个有效 GT 帧 · MANO + 七种手 · 18 个共同功能区 · 高斯宽度 8 mm</p>
-      <p>颜色表示功能编号，强度表示接近物体表面的程度。交互页面可逐区检查手与物体的对应，
+      <p>{clip_count} 条序列 · {frame_count:,} 个有效 GT 帧 · MANO + 七种手 · 18 部位 × 掌侧/侧面/背侧 · 高斯宽度 8 mm</p>
+      <p>掌侧保留功能色，侧面为琥珀混色，背侧为暗灰混色；编号 P/L/D 明确侧别。抓握标签只取掌侧。交互页面可逐区检查手与物体的对应，
       并切换 MANO 目标与重定向后的实际接触。</p>
       <section><h2>统一分区图谱</h2><a href="functional_partition_atlas.png"><img src="functional_partition_atlas.png" alt="18 区功能图谱"></a></section>
       {''.join(cards)}

@@ -9,6 +9,9 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
+CONTACT_SCHEMA = "functional_surface_v2"
+SIDES = ("palmar", "lateral", "dorsal")
+
 
 class SurfaceDistanceGrid:
     """Fast unsigned distance to dense surface samples, with a measured grid error.
@@ -26,7 +29,8 @@ class SurfaceDistanceGrid:
         grid = np.ones(shape, bool)
         indices = np.rint((samples-self.origin)/resolution).astype(int)
         grid[tuple(indices.T)] = False
-        self.grid = (distance_transform_edt(grid)*resolution).astype(np.float32)
+        distance, self.nearest = distance_transform_edt(grid, return_indices=True)
+        self.grid = (distance*resolution).astype(np.float32)
 
     def query(self, points):
         from scipy.ndimage import map_coordinates
@@ -34,7 +38,10 @@ class SurfaceDistanceGrid:
         inside = ((coordinates >= 0) & (coordinates <= np.asarray(self.grid.shape)-1)).all(-1)
         distance = np.full(len(points), np.inf, np.float32)
         distance[inside] = map_coordinates(self.grid, coordinates[inside].T, order=1, prefilter=False)
-        return distance, None
+        nearest = np.full_like(points, np.nan, dtype=np.float32)
+        indices = np.rint(coordinates[inside]).astype(int)
+        nearest[inside] = self.nearest[:, indices[:, 0], indices[:, 1], indices[:, 2]].T * self.resolution + self.origin
+        return distance, nearest
 
 FINGERS = ("thumb", "index", "middle", "ring", "little")
 REGION_COUNT = 18
@@ -63,6 +70,68 @@ def taxonomy():
         result.append(dict(id=16+k, name=name, function=function,
                            color=(COLORS[15+k]*255).astype(int).tolist()))
     return result
+
+
+def surface_taxonomy():
+    """Flattening order is region-major: (region - 1) * 3 + side."""
+    return [dict(id=3*(r["id"]-1)+s+1, region_id=r["id"], side=side,
+                 name=f"{r['name']}_{side}", grasp_eligible=(s == 0))
+            for r in taxonomy() for s, side in enumerate(SIDES)]
+
+
+def vertex_normals(vertices, faces):
+    triangles = vertices[faces]
+    normals = np.zeros_like(vertices)
+    area_normal = np.cross(triangles[:, 1]-triangles[:, 0], triangles[:, 2]-triangles[:, 0])
+    for k in range(3):
+        np.add.at(normals, faces[:, k], area_normal)
+    return normals / np.linalg.norm(normals, axis=-1, keepdims=True).clip(1e-12)
+
+
+def surface_sides(points, normals, wrist, bases, chains, partition):
+    """Fixed anatomical sides in a right hand's neutral material surface.
+
+    Project the palm-facing axis perpendicular to each local bone segment.
+    This follows curved fingers and is independent of the camera/object pose.
+    Side bands deliberately have zero palmar membership on back-facing normals.
+    """
+    forward = np.mean(bases, axis=0)-wrist
+    radial = bases[0]-bases[-1]
+    palmar = np.cross(forward, radial)
+    length = np.linalg.norm(palmar)
+    if length < 1e-10:
+        raise ValueError("degenerate right-hand palm frame")
+    palmar /= length
+    direction = partition[:, 15:].sum(-1, keepdims=True)*palmar
+    for f, chain in enumerate(chains):
+        if chain is None:
+            continue
+        a, delta = chain[:-1], np.diff(chain, axis=0)
+        length2 = np.square(delta).sum(-1).clip(1e-12)
+        alpha = np.clip(np.einsum("psd,sd->ps", points[:, None]-a, delta)/length2, 0, 1)
+        near = a[None]+alpha[..., None]*delta
+        segment = np.square(points[:, None]-near).sum(-1).argmin(-1)
+        tangent = delta[segment]/np.sqrt(length2[segment, None])
+        pad = palmar-np.sum(tangent*palmar, axis=-1, keepdims=True)*tangent
+        pad /= np.linalg.norm(pad, axis=-1, keepdims=True).clip(1e-12)
+        direction += partition[:, 3*f:3*f+3].sum(-1, keepdims=True)*pad
+    direction /= np.linalg.norm(direction, axis=-1, keepdims=True).clip(1e-12)
+    score = np.sum(normals*direction, axis=-1)
+    palmar_weight = np.clip((score-.25)/.5, 0, 1)
+    dorsal_weight = np.clip((-score-.25)/.5, 0, 1)
+    return np.stack((palmar_weight, 1-palmar_weight-dorsal_weight, dorsal_weight), -1).astype(np.float32)
+
+
+def surface_partition(partition, sides):
+    return (partition[..., :, None]*sides[..., None, :]).reshape(*partition.shape[:-1], 54)
+
+
+def facing_weight(points, normals, targets, tolerance=1e-6):
+    """Reject evidence through the back of a surface, including thin fingers."""
+    delta = targets-points
+    distance = np.linalg.norm(delta, axis=-1)
+    cosine = np.sum(delta*normals, axis=-1)/distance.clip(1e-12)
+    return np.nan_to_num(np.where(distance <= tolerance, 1, np.clip(cosine/.25, 0, 1))).astype(np.float32)
 
 
 def arclength_coordinate(points, chain):
@@ -120,7 +189,8 @@ def gaussian(distance, sigma):
     return np.where(distance <= 3*sigma, np.exp(-0.5*(distance/sigma)**2), 0).astype(np.float32)
 
 
-def object_contact_field(object_points, hand_points, partition, sigma, neighbors=32):
+def object_contact_field(object_points, hand_points, partition, sigma, neighbors=32,
+                         hand_normals=None):
     """Independent region channels, max of Gaussian surface evidence per channel.
 
     Queries use nearby area-sampled hand surface points; the surface sampling and
@@ -130,7 +200,10 @@ def object_contact_field(object_points, hand_points, partition, sigma, neighbors
     distance, indices = cKDTree(hand_points).query(object_points, k=min(neighbors, len(hand_points)))
     if distance.ndim == 1:
         distance, indices = distance[:, None], indices[:, None]
-    field = (gaussian(distance, sigma)[..., None] * partition[indices]).max(1)
+    evidence = gaussian(distance, sigma)
+    if hand_normals is not None:
+        evidence *= facing_weight(hand_points[indices], hand_normals[indices], object_points[:, None])
+    field = (evidence[..., None] * partition[indices]).max(1)
     return field.astype(np.float32)
 
 

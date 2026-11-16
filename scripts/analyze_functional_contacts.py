@@ -24,7 +24,8 @@ from handmimic.data.dexycb import load
 from handmimic.data.mano import decode, _ModelUnpickler, _array
 from handmimic.data.functional_contact import (
     mano_partition, surface_samples, gaussian, object_contact_field, taxonomy,
-    SurfaceDistanceGrid,
+    SurfaceDistanceGrid, CONTACT_SCHEMA, surface_taxonomy, surface_sides,
+    surface_partition, vertex_normals, facing_weight,
 )
 from handmimic.data.morphology import Morphology, export_aero, transform
 
@@ -73,11 +74,21 @@ def gt_track(config, name):
     partition = mano_partition(neutral_v[0], neutral_j[0], _array(model["weights"]))
     faces = np.asarray(model["f"], np.int32)
     mesh = trimesh.Trimesh(neutral_v[0], faces, process=False)
-    _, weights, face_ids, bary = surface_samples(mesh, partition, config["hand_samples"], config["seed"])
+    trimesh.repair.fix_normals(mesh, multibody=True)
+    faces = np.asarray(mesh.faces, np.int32)
+    points, weights, face_ids, bary = surface_samples(mesh, partition, config["hand_samples"], config["seed"])
+    chains = [neutral_j[0, 1+4*f:5+4*f] for f in range(5)]
+    side_args = (neutral_j[0, 0], neutral_j[0, [5, 9, 13, 17]], chains)
+    sides = surface_sides(neutral_v[0], mesh.vertex_normals, *side_args, partition)
+    sample_sides = surface_sides(points, mesh.face_normals[face_ids], *side_args, weights)
     return dict(vertices=vertices.astype(np.float32), joints=joints.astype(np.float32),
                 object_pose=raw["obj"][a:b].astype(np.float32), partition=partition,
                 faces=faces, sample_partition=weights, sample_faces=face_ids,
                 sample_bary=bary.astype(np.float32), neutral_vertices=neutral_v[0],
+                side_weights=sides, sample_side_weights=sample_sides,
+                surface_partition=surface_partition(partition, sides),
+                sample_surface_partition=surface_partition(weights, sample_sides),
+                normals=np.asarray(mesh.vertex_normals, np.float32), schema_version=CONTACT_SCHEMA,
                 neutral_joints=neutral_j[0], area=float(mesh.area),
                 source_frames=np.arange(lo+a, lo+b), reconstruction_error_m=float(error.mean()),
                 world_T_camera=world, table_stats=raw["table_stats"], beta_path=str(beta_path))
@@ -89,22 +100,33 @@ def fields(config, object_points, object_tree, poses, surface, mano_vertices=Non
         if mano_vertices is None:
             points = transform(surface["sample_points"], pose, surface["sample_links"])
             vertices = transform(surface["vertices"], pose, surface["links"])
+            normals = np.einsum("nij,nj->ni", pose[surface["sample_links"], :3, :3], surface["sample_normals"])
+            vn = np.einsum("nij,nj->ni", pose[surface["links"], :3, :3], surface["normals"])
         else:
             vertices = mano_vertices[t]
             triangles = vertices[surface["faces"][surface["sample_faces"]]]
             points = np.einsum("ni,nij->nj", surface["sample_bary"], triangles)
+            vn = vertex_normals(vertices, surface["faces"])
+            normals = np.einsum("ni,nij->nj", surface["sample_bary"], vn[surface["faces"][surface["sample_faces"]]])
+            normals /= np.linalg.norm(normals, axis=-1, keepdims=True).clip(1e-12)
         # Object is rigid: evaluate all labels in a common object-local coordinate.
         object_pose = poses[t] if mano_vertices is not None else surface["object_pose"][t]
         rotation, position = object_pose[:3, :3], object_pose[:3, 3]
         local_points = (points-position) @ rotation
         local_vertices = (vertices-position) @ rotation
-        sample_contacts.append(gaussian(object_tree.query(local_points)[0], config["sigma_m"]))
-        contacts.append(gaussian(object_tree.query(local_vertices)[0], config["sigma_m"]))
+        distance, nearest = object_tree.query(local_points)
+        sample_contacts.append(gaussian(distance, config["sigma_m"])*facing_weight(local_points, normals @ rotation, nearest, .001))
+        distance, nearest = object_tree.query(local_vertices)
+        contacts.append(gaussian(distance, config["sigma_m"])*facing_weight(local_vertices, vn @ rotation, nearest, .001))
         fields_out.append(object_contact_field(object_points, local_points,
-                                               surface["sample_partition"], config["sigma_m"]))
+                                               surface["sample_surface_partition"], config["sigma_m"],
+                                               hand_normals=normals @ rotation))
+    full_field = np.asarray(fields_out, np.float16)
     return dict(vertex_contact=np.asarray(contacts, np.float16),
+                vertex_grasp_contact=np.asarray(contacts, np.float16)*surface["side_weights"][:, 0],
                 sample_contact=np.asarray(sample_contacts, np.float16),
-                object_field=np.asarray(fields_out, np.float16))
+                object_surface_field=full_field,
+                object_field=full_field.reshape(len(poses), len(object_points), 18, 3)[..., 0])
 
 
 def metrics(target, actual, support, object_area, hand_area, sample_contacts):
@@ -136,6 +158,8 @@ def main():
     parser.add_argument("--sources", nargs="*", help="Optional explicit subset; default full existing manifest")
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
+    if config.get("schema_version") != CONTACT_SCHEMA:
+        raise ValueError("surface-side labels require functional_surface_v2 config")
     output = Path(config["output"])
     output.mkdir(parents=True, exist_ok=True)
     if args.render_only:
@@ -177,14 +201,15 @@ def main():
     sources = [(split, name) for split, names in manifest["splits"].items() for name in names
                if args.sources is None or name in args.sources]
     report = dict(config=config, source_git=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                  taxonomy=taxonomy(), aero_fk_check=aero_check,
+                  schema_version=CONTACT_SCHEMA, taxonomy=taxonomy(), surface_taxonomy=surface_taxonomy(),
+                  aero_fk_check=aero_check,
                   object_sampling_error_mm=dict(mean=float(distance_error.mean()*1000),
                                                 p95=float(np.quantile(distance_error, .95)*1000),
                                                 max=float(distance_error.max()*1000)),
                   distance_grid_error_mm=dict(mean=float(grid_error.mean()*1000),
                                              p95=float(np.quantile(grid_error, .95)*1000),
                                              max=float(grid_error.max()*1000)),
-                  clips=[], semantics="unsigned geometric proximity, not forces or physical feasibility")
+                  clips=[], semantics="54 anatomical surface channels; object_field is palmar-only, normal-facing geometric proximity; not force or feasibility")
     paths = [Path(args.config), Path(config["manifest"]), Path(config["mano_model"]), object_path]
     paths += list(Path("src/handmimic/data").glob("*.py")) + [Path(__file__)]
     paths += [Path(p) for hand in hands.values() for p in hand.assets]
@@ -195,13 +220,16 @@ def main():
         directory.mkdir(parents=True, exist_ok=True)
         gt = gt_track(config, name)
         paths.extend([Path(config["dataset"]) / name / "pose.npz", Path(gt["beta_path"])])
-        surface = {key: gt[key] for key in ("faces", "sample_faces", "sample_bary", "sample_partition")}
+        surface = {key: gt[key] for key in ("faces", "sample_faces", "sample_bary", "sample_partition",
+                                          "sample_surface_partition", "side_weights")}
         mano = fields(config, object_points, tree, gt["object_pose"], surface, gt["vertices"])
         np.savez_compressed(directory / "mano.npz", **{k: v for k, v in gt.items()
                             if k not in ("table_stats", "beta_path")}, **mano)
         if number == 0:
             np.savez_compressed(assets / "mano.npz", vertices=gt["neutral_vertices"],
-                                faces=gt["faces"], partition=gt["partition"], joints=gt["neutral_joints"])
+                                faces=gt["faces"], partition=gt["partition"], joints=gt["neutral_joints"],
+                                side_weights=gt["side_weights"], surface_partition=gt["surface_partition"],
+                                normals=gt["normals"], schema_version=CONTACT_SCHEMA)
         strength = mano["object_field"].astype(np.float32).max(-1).mean(-1)
         contacting = np.flatnonzero(strength > .02)
         clip = dict(source=name, split=split, frames=len(gt["vertices"]), fps=30,
@@ -216,11 +244,12 @@ def main():
             retarget_seconds = time.monotonic()-stage_start
             sample_surface = dict(hand.surface, object_pose=gt["object_pose"])
             actual = fields(config, object_points, tree, retarget["poses"], sample_surface)
-            np.savez_compressed(directory / f"{hand_name}.npz", **retarget, **actual,
+            np.savez_compressed(directory / f"{hand_name}.npz", **retarget, **actual, schema_version=CONTACT_SCHEMA,
                                 source_frames=gt["source_frames"], support_mask=hand.support)
             m = metrics(mano["object_field"], actual["object_field"], hand.support,
                         obj.area, hand.surface["area"], actual["sample_contact"])
             m.update(tip_error_mm=float(retarget["tip_error_m"].mean()*1000),
+                     side_contact_mass=actual["object_surface_field"].astype(np.float32).reshape(-1, 18, 3).sum((0, 1), dtype=np.float64).tolist(),
                      target_error_mm=float(retarget["target_error_m"].mean()*1000),
                      max_limit_violation=retarget["max_limit_violation"],
                      max_mimic_error=retarget["max_mimic_error"],

@@ -12,7 +12,10 @@ import trimesh
 import yaml
 from scipy.spatial.transform import Rotation
 
-from .functional_contact import FINGERS, finger_partition, palm_partition, simplify_surface
+from .functional_contact import (
+    CONTACT_SCHEMA, FINGERS, finger_partition, palm_partition, simplify_surface,
+    surface_sides, surface_partition,
+)
 from .retarget import recipe
 
 
@@ -218,6 +221,8 @@ class Morphology:
                     xyz = np.fromstring(origin.attrib.get("xyz", "0 0 0"), sep=" ")
                     rpy = np.fromstring(origin.attrib.get("rpy", "0 0 0"), sep=" ")
                     mesh.vertices = mesh.vertices @ Rotation.from_euler("xyz", rpy).as_matrix().T + xyz
+                # Several assets contain reversed/disconnected visual components.
+                trimesh.repair.fix_normals(mesh, multibody=True)
                 world = mesh.vertices @ self.neutral[li, :3, :3].T + self.neutral[li, :3, 3]
                 weights = self._partition(world, name)
                 # Exclude wrist mounts/forearms entirely from contact evidence.
@@ -240,11 +245,31 @@ class Morphology:
             wp = points[mask] @ self.neutral[li, :3, :3].T + self.neutral[li, :3, 3]
             weights[mask] = self._partition(wp, self.link_names[li])
         display = trimesh.util.concatenate(displays)
+        chains = [self.neutral[[self.link_names.index(n) for n in self.spec["chains"][f]], :3, 3]
+                  if f in self.spec["chains"] else None for f in FINGERS]
+
+        def sides(local_points, local_normals, local_links, partition):
+            world = transform(local_points, self.neutral, local_links)
+            normals = np.einsum("nij,nj->ni", self.neutral[local_links, :3, :3], local_normals)
+            return surface_sides(world, normals, self.wrist,
+                                 self.neutral[self.base_links, :3, 3], chains, partition)
+
+        display_partition = np.concatenate(display_weights)
+        display_normals = np.asarray(display.vertex_normals, np.float32)
+        display_links = np.concatenate(display_links)
+        display_sides = sides(display.vertices, display_normals, display_links, display_partition)
+        sample_normals = np.asarray(mesh.face_normals[faces], np.float32)
+        sample_sides = sides(points, sample_normals, sample_links, weights)
         self.surface = dict(vertices=np.asarray(display.vertices, np.float32),
                             faces=np.asarray(display.faces, np.int32),
-                            links=np.concatenate(display_links), partition=np.concatenate(display_weights),
+                            links=display_links, partition=display_partition,
+                            normals=display_normals, side_weights=display_sides,
+                            surface_partition=surface_partition(display_partition, display_sides),
                             sample_points=points.astype(np.float32), sample_links=sample_links,
-                            sample_partition=weights, area=float(mesh.area))
+                            sample_partition=weights, sample_normals=sample_normals,
+                            sample_side_weights=sample_sides,
+                            sample_surface_partition=surface_partition(weights, sample_sides),
+                            schema_version=CONTACT_SCHEMA, area=float(mesh.area))
         if not np.allclose(weights.sum(-1), 1, atol=1e-5):
             raise ValueError(f"unassigned contact surface on {self.name}")
 
