@@ -1,0 +1,124 @@
+# Geometry-only GT analysis; no policy training or force/contact ground truth.
+dataset: /data1/jiaozx/data/DexYCB_data
+mano_model: /data1/jiaozx/manopth/mano/models/MANO_RIGHT.pkl
+dex_retargeting: /data1/jiaozx/dex-retargeting
+aero_mjcf: /data1/jiaozx/DexEffect/third_party/mujoco_menagerie/tetheria_aero_hand_open/right_hand.xml
+manifest: artifacts/object_reference_002_v3/split_manifest.json
+output: artifacts/functional_contact_002_20261116
+seed: 1729
+sigma_m: 0.008
+object_samples: 2048
+hand_samples: 8192
+object_distance_samples: 65536
+distance_grid_m: 0.001
+render_voxel_m: 0.002
+visualize_sources:
+  - 20200709-subject-01/20200709_141754
+  - 20200903-subject-04/20200903_103554
+  - 20200928-subject-07/20200928_143249
+hands:
+  inspire:
+    split: train_morphology
+    config: inspire_hand_right.yml
+    palm: hand_base_link
+    wrist: base
+    chains:
+      thumb: [thumb_proximal, thumb_intermediate, thumb_distal, thumb_tip]
+      index: [index_proximal, index_intermediate, index_tip]
+      middle: [middle_proximal, middle_intermediate, middle_tip]
+      ring: [ring_proximal, ring_intermediate, ring_tip]
+      little: [pinky_proximal, pinky_intermediate, pinky_tip]
+    palm_extra: [thumb_proximal_base]
+  shadow:
+    split: train_morphology
+    config: shadow_hand_right.yml
+    palm: palm
+    wrist: wrist
+    chains:
+      thumb: [thproximal, thmiddle, thdistal, thtip]
+      index: [ffproximal, ffmiddle, ffdistal, fftip]
+      middle: [mfproximal, mfmiddle, mfdistal, mftip]
+      ring: [rfproximal, rfmiddle, rfdistal, rftip]
+      little: [lfproximal, lfmiddle, lfdistal, lftip]
+    finger_extra:
+      thumb: [thbase, thhub]
+      index: [ffknuckle]
+      middle: [mfknuckle]
+      ring: [rfknuckle]
+      little: [lfknuckle]
+    palm_extra: [lfmetacarpal]
+  ability:
+    split: train_morphology
+    config: ability_hand_right.yml
+    palm: thumb_base
+    wrist: base
+    chains:
+      thumb: [thumb_L1, thumb_L2, thumb_tip]
+      index: [index_L1, index_L2, index_tip]
+      middle: [middle_L1, middle_L2, middle_tip]
+      ring: [ring_L1, ring_L2, ring_tip]
+      little: [pinky_L1, pinky_L2, pinky_tip]
+  svh:
+    split: train_morphology
+    config: schunk_svh_hand_right.yml
+    palm: right_hand_e1
+    wrist: right_hand_e1
+    chains:
+      thumb: [right_hand_a, right_hand_b, right_hand_c, thtip]
+      index: [right_hand_l, right_hand_p, right_hand_t, fftip]
+      middle: [right_hand_k, right_hand_o, right_hand_s, mftip]
+      ring: [right_hand_j, right_hand_n, right_hand_r, rftip]
+      little: [right_hand_i, right_hand_m, right_hand_q, lftip]
+    finger_extra:
+      thumb: [right_hand_z]
+      index: [right_hand_virtual_l]
+      middle: [right_hand_virtual_k]
+      ring: [right_hand_virtual_j]
+      little: [right_hand_virtual_i]
+    palm_extra: [right_hand_e2]
+  leap:
+    split: train_morphology
+    config: leap_hand_right.yml
+    palm: palm_lower
+    wrist: base
+    chains:
+      thumb: [thumb_pip, thumb_dip, thumb_fingertip, thumb_tip_head]
+      index: [pip, dip, fingertip, index_tip_head]
+      middle: [pip_2, dip_2, fingertip_2, middle_tip_head]
+      ring: [pip_3, dip_3, fingertip_3, ring_tip_head]
+    finger_extra:
+      thumb: [thumb_temp_base]
+      index: [mcp_joint]
+      middle: [mcp_joint_2]
+      ring: [mcp_joint_3]
+  allegro:
+    split: heldout_morphology_analysis_only
+    config: allegro_hand_right.yml
+    palm: base_link
+    wrist: base_link
+    chains:
+      thumb: [link_13.0, link_14.0, link_15.0, link_15.0_tip]
+      index: [link_1.0, link_2.0, link_3.0, link_3.0_tip]
+      middle: [link_5.0, link_6.0, link_7.0, link_7.0_tip]
+      ring: [link_9.0, link_10.0, link_11.0, link_11.0_tip]
+    finger_extra:
+      thumb: [link_12.0]
+      index: [link_0.0]
+      middle: [link_4.0]
+      ring: [link_8.0]
+  aero:
+    split: heldout_morphology_analysis_only
+    palm: palm
+    wrist: palm
+    chains:
+      thumb: [right_thumb_mcp_link, right_thumb_proximal_link, right_thumb_distal_link, thumb_tip]
+      index: [right_index_proximal_link, right_index_middle_link, right_index_distal_link, index_tip]
+      middle: [right_middle_proximal_link, right_middle_middle_link, right_middle_distal_link, middle_tip]
+      ring: [right_ring_proximal_link, right_ring_middle_link, right_ring_distal_link, ring_tip]
+      little: [right_pinky_proximal_link, right_pinky_middle_link, right_pinky_distal_link, little_tip]
+    finger_extra:
+      thumb: [right_t_link]
+      index: [right_index_f_link]
+      middle: [right_middle_f_link]
+      ring: [right_ring_f_link]
+      little: [right_pinky_f_link]

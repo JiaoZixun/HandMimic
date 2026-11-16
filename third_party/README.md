@@ -22,3 +22,12 @@ MIT SuperMimic-Repro-Sim2Real files pinned above; the mathematical heads and lea
 loop follow that reproduction and the paper. This source is a third-party reproduction,
 not an author-official release. See `docs/ORIGIN_SUPERMIMIC.md` for exact paper settings,
 implementation choices, Inspire morphology adaptations, and license attribution.
+
+The functional contact experiment uses external DexRetargeting 0.5.0 and its
+Inspire, Shadow, Ability, Schunk SVH, LEAP and Allegro hand assets. Original license
+files remain alongside those external assets (including Shadow's GPL license);
+no additional robot meshes are distributed in this repository. The external
+MuJoCo Menagerie `tetheria_aero_hand_open` assets retain their Apache-2.0 license.
+The generated Aero URDF and derived mesh/surface caches are ignored experiment
+artifacts. That conversion preserves the rigid kinematic tree only, not the
+source tendons, springs or actuation. See `docs/FUNCTIONAL_CONTACT_20261116.md`.
